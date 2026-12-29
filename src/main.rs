@@ -1,0 +1,103 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use anyhow::Result;
+use protodeck::app::{BackendCommand, ProtoDeckApp};
+use protodeck::config::ConfigStore;
+use protodeck::core::auth::SecurityGuard;
+use protodeck::core::manager::ServerManager;
+use protodeck::core::telemetry::{LogLevel, TelemetryHub};
+use tokio::sync::mpsc;
+
+fn main() -> Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
+
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
+
+    let store = ConfigStore::default_store()?;
+    let config = store.load_or_init()?;
+    let security = SecurityGuard::new(config.security.clone(), store.crypto.clone());
+    let telemetry = TelemetryHub::new();
+
+    telemetry.log(
+        LogLevel::Info,
+        None,
+        None,
+        format!(
+            "ProtoDeck v1.0 initialized (data dir: {})",
+            store.data_dir.display()
+        ),
+    );
+
+    // Spawn decoupled Tokio runtime on dedicated background thread pool
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("protodeck-net")
+        .build()?;
+
+    let manager = ServerManager::new(security.clone(), telemetry.clone(), store.data_dir.clone());
+    let status_rx = manager.subscribe_status();
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
+
+    let manager_bg = manager.clone();
+    rt.spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                BackendCommand::StartProfile { profile, users } => {
+                    let _ = manager_bg.start_profile(profile, users).await;
+                }
+                BackendCommand::StopProfile { profile_id } => {
+                    manager_bg.stop_profile(&profile_id).await;
+                }
+                BackendCommand::StartAll { profiles, users } => {
+                    manager_bg.start_all(profiles, users).await;
+                }
+                BackendCommand::StopAll => {
+                    manager_bg.stop_all().await;
+                }
+                BackendCommand::Shutdown => {
+                    manager_bg.stop_all().await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("ProtoDeck — Multi-Protocol File Server")
+            .with_inner_size([1060.0, 680.0])
+            .with_min_inner_size([860.0, 540.0]),
+        ..Default::default()
+    };
+
+    let ui_result = eframe::run_native(
+        "ProtoDeck",
+        native_options,
+        Box::new(move |cc| {
+            Ok(Box::new(ProtoDeckApp::new(
+                cc,
+                store,
+                config,
+                security,
+                telemetry,
+                cmd_tx,
+                status_rx,
+                start_minimized,
+            )))
+        }),
+    );
+
+    // Ensure graceful shutdown of all active server instances before exiting process
+    rt.block_on(manager.stop_all());
+    rt.shutdown_timeout(std::time::Duration::from_secs(3));
+
+    if let Err(err) = ui_result {
+        anyhow::bail!("ProtoDeck GUI exited with error: {}", err);
+    }
+    Ok(())
+}

@@ -1,0 +1,564 @@
+use eframe::egui;
+use egui::RichText;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+
+use crate::config::models::{AppConfig, ServerProfile, UserAccount};
+use crate::config::ConfigStore;
+use crate::core::auth::{hash_password, SecurityGuard};
+use crate::core::manager::ProfileRunState;
+use crate::core::telemetry::{LogLevel, TelemetryHub};
+use crate::network::firewall::{
+    check_profile_firewall_rule, set_windows_auto_start, FirewallRuleStatus,
+};
+use crate::network::interfaces::{
+    discover_interfaces, primary_lan_ip, NetworkInterfaceInfo,
+};
+use crate::ui::logs_view::{render_logs_view, LogsViewState};
+use crate::ui::monitor_view::render_monitor_view;
+use crate::ui::network_view::{render_network_view, NetworkAction, NetworkViewState};
+use crate::ui::profiles_view::{render_profiles_view, ProfileAction, ProfilesViewState};
+use crate::ui::security_view::{render_security_view, SecurityAction, SecurityViewState};
+use crate::ui::settings_view::{render_settings_view, SettingsAction};
+use crate::ui::sidebar::render_sidebar;
+use crate::ui::tray::{SystemTrayManager, TrayCommand};
+use crate::ui::{apply_dark_theme, colors, ActiveTab};
+
+/// Commands dispatched from UI thread to decoupled Tokio backend runtime via unbounded mpsc channel.
+#[derive(Debug)]
+pub enum BackendCommand {
+    StartProfile {
+        profile: ServerProfile,
+        users: Vec<UserAccount>,
+    },
+    StopProfile {
+        profile_id: String,
+    },
+    StartAll {
+        profiles: Vec<ServerProfile>,
+        users: Vec<UserAccount>,
+    },
+    StopAll,
+    Shutdown,
+}
+
+pub struct ProtoDeckApp {
+    store: ConfigStore,
+    config: AppConfig,
+    security: SecurityGuard,
+    telemetry: TelemetryHub,
+    cmd_tx: mpsc::UnboundedSender<BackendCommand>,
+    status_rx: watch::Receiver<HashMap<String, ProfileRunState>>,
+
+    active_tab: ActiveTab,
+    interfaces: Vec<NetworkInterfaceInfo>,
+    selected_display_ip: String,
+    firewall_statuses: HashMap<String, FirewallRuleStatus>,
+
+    profiles_state: ProfilesViewState,
+    users_state: crate::ui::users_view::UsersViewState,
+    network_state: NetworkViewState,
+    security_state: SecurityViewState,
+    logs_state: LogsViewState,
+    startup_status_msg: Option<String>,
+
+    tray: Option<SystemTrayManager>,
+    allow_close: bool,
+    start_hidden_pending: bool,
+    last_repaint: Instant,
+}
+
+impl ProtoDeckApp {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        store: ConfigStore,
+        config: AppConfig,
+        security: SecurityGuard,
+        telemetry: TelemetryHub,
+        cmd_tx: mpsc::UnboundedSender<BackendCommand>,
+        status_rx: watch::Receiver<HashMap<String, ProfileRunState>>,
+        start_minimized: bool,
+    ) -> Self {
+        apply_dark_theme(&cc.egui_ctx);
+
+        let interfaces = discover_interfaces();
+        let selected_display_ip = config
+            .general
+            .preferred_display_ip
+            .clone()
+            .filter(|ip| !ip.is_empty())
+            .unwrap_or_else(|| primary_lan_ip(&interfaces));
+
+        let mut firewall_statuses = HashMap::new();
+        for p in &config.profiles {
+            firewall_statuses.insert(p.id.clone(), check_profile_firewall_rule(p));
+        }
+
+        // Trigger auto-start profiles
+        let auto_profiles: Vec<ServerProfile> = config
+            .profiles
+            .iter()
+            .filter(|p| p.auto_start)
+            .cloned()
+            .collect();
+        if !auto_profiles.is_empty() {
+            let _ = cmd_tx.send(BackendCommand::StartAll {
+                profiles: auto_profiles,
+                users: config.users.clone(),
+            });
+        }
+
+        let tray = SystemTrayManager::try_new();
+        let start_hidden_pending =
+            (start_minimized || config.general.start_minimized) && tray.is_some();
+
+        Self {
+            store,
+            config,
+            security,
+            telemetry,
+            cmd_tx,
+            status_rx,
+            active_tab: ActiveTab::Profiles,
+            interfaces,
+            selected_display_ip,
+            firewall_statuses,
+            profiles_state: ProfilesViewState::default(),
+            users_state: crate::ui::users_view::UsersViewState::default(),
+            network_state: NetworkViewState::default(),
+            security_state: SecurityViewState::default(),
+            logs_state: LogsViewState::default(),
+            startup_status_msg: None,
+            tray,
+            allow_close: false,
+            start_hidden_pending,
+            last_repaint: Instant::now(),
+        }
+    }
+
+    fn save_config(&self) {
+        if let Err(err) = self.store.save(&self.config) {
+            self.telemetry.log(
+                LogLevel::Error,
+                None,
+                None,
+                format!("Failed to save config.toml: {}", err),
+            );
+        }
+    }
+
+    fn refresh_network_and_firewall(&mut self) {
+        self.interfaces = discover_interfaces();
+        self.firewall_statuses.clear();
+        for p in &self.config.profiles {
+            self.firewall_statuses
+                .insert(p.id.clone(), check_profile_firewall_rule(p));
+        }
+    }
+
+    fn handle_tray_events(&mut self, ctx: &egui::Context, statuses: &HashMap<String, ProfileRunState>) {
+        let Some(tray) = &self.tray else {
+            return;
+        };
+        while let Some(cmd) = tray.poll_command() {
+            match cmd {
+                TrayCommand::ShowWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayCommand::StartAll => {
+                    let _ = self.cmd_tx.send(BackendCommand::StartAll {
+                        profiles: self.config.profiles.clone(),
+                        users: self.config.users.clone(),
+                    });
+                }
+                TrayCommand::StopAll => {
+                    let _ = self.cmd_tx.send(BackendCommand::StopAll);
+                }
+                TrayCommand::CopyActiveUrl => {
+                    let active = self
+                        .config
+                        .profiles
+                        .iter()
+                        .find(|p| statuses.get(&p.id).map(|s| s.is_running()).unwrap_or(false))
+                        .or_else(|| self.config.profiles.first());
+                    if let Some(p) = active {
+                        ctx.copy_text(p.connect_url(&self.selected_display_ip));
+                    }
+                }
+                TrayCommand::Exit => {
+                    let _ = self.cmd_tx.send(BackendCommand::Shutdown);
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for ProtoDeckApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.start_hidden_pending {
+            self.start_hidden_pending = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        // Intercept window close (X) for Minimize-to-Tray on Windows
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.config.general.minimize_to_tray && !self.allow_close && self.tray.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                let _ = self.cmd_tx.send(BackendCommand::Shutdown);
+            }
+        }
+
+        let statuses = self.status_rx.borrow().clone();
+        self.handle_tray_events(ctx, &statuses);
+
+        let telemetry_snap = self.telemetry.snapshot();
+        let banned_ips = self.security.list_banned();
+
+        // Keep live telemetry & tray polling crisp (4 Hz)
+        if self.last_repaint.elapsed() >= Duration::from_millis(250) {
+            self.last_repaint = Instant::now();
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
+
+        // 1. TOP BAR
+        egui::TopBottomPanel::top("top_bar")
+            .exact_height(46.0)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(
+                        RichText::new("ProtoDeck v1.0")
+                            .color(colors::ACCENT_CYAN)
+                            .strong()
+                            .size(16.0),
+                    );
+                    ui.separator();
+                    ui.label(RichText::new("Active IP:").color(colors::TEXT_MUTED));
+                    egui::ComboBox::from_id_salt("active_ip_selector")
+                        .selected_text(&self.selected_display_ip)
+                        .show_ui(ui, |ui| {
+                            for iface in &self.interfaces {
+                                let ip_str = iface.ip.to_string();
+                                if ui
+                                    .selectable_value(
+                                        &mut self.selected_display_ip,
+                                        ip_str.clone(),
+                                        iface.display_label(),
+                                    )
+                                    .changed()
+                                {
+                                    self.config.general.preferred_display_ip = Some(ip_str);
+                                    self.save_config();
+                                }
+                            }
+                        });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(RichText::new("Stop All").color(colors::STATUS_ERR).strong())
+                            .clicked()
+                        {
+                            let _ = self.cmd_tx.send(BackendCommand::StopAll);
+                        }
+                        if ui
+                            .button(RichText::new("Start All").color(colors::STATUS_ON).strong())
+                            .clicked()
+                        {
+                            let _ = self.cmd_tx.send(BackendCommand::StartAll {
+                                profiles: self.config.profiles.clone(),
+                                users: self.config.users.clone(),
+                            });
+                        }
+                    });
+                });
+            });
+
+        // 2. BOTTOM STATUS BAR
+        egui::TopBottomPanel::bottom("status_bar")
+            .exact_height(28.0)
+            .show(ctx, |ui| {
+                let running_count = statuses.values().filter(|s| s.is_running()).count();
+                let fw_summary = if self.firewall_statuses.values().any(|s| s.is_ok()) {
+                    ("OK (Any IP)", colors::STATUS_ON)
+                } else if cfg!(windows) {
+                    ("Perlu Cek", colors::STATUS_WARN)
+                } else {
+                    ("Linux/Dev", colors::TEXT_MUTED)
+                };
+
+                ui.horizontal_centered(|ui| {
+                    ui.label(
+                        RichText::new(if running_count > 0 {
+                            format!("Active ({} server)", running_count)
+                        } else {
+                            "Ready".to_string()
+                        })
+                        .color(if running_count > 0 {
+                            colors::STATUS_ON
+                        } else {
+                            colors::TEXT_MUTED
+                        })
+                        .size(12.0),
+                    );
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("Connections: {}", telemetry_snap.active_connections))
+                            .size(12.0),
+                    );
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("Up: {:.2} MB/s", telemetry_snap.total_up_mbps))
+                            .color(colors::STATUS_ON)
+                            .size(12.0),
+                    );
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("Down: {:.2} MB/s", telemetry_snap.total_down_mbps))
+                            .color(colors::ACCENT_CYAN)
+                            .size(12.0),
+                    );
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("Firewall: {}", fw_summary.0))
+                            .color(fw_summary.1)
+                            .size(12.0),
+                    );
+                });
+            });
+
+        // 3. LEFT SIDEBAR
+        egui::SidePanel::left("left_sidebar")
+            .default_width(210.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                render_sidebar(
+                    ui,
+                    &mut self.active_tab,
+                    &self.config.profiles,
+                    &statuses,
+                    telemetry_snap.active_connections,
+                    banned_ips.len(),
+                );
+            });
+
+        // 4. MAIN WORKSPACE
+        egui::CentralPanel::default().show(ctx, |ui| match self.active_tab {
+            ActiveTab::Profiles => {
+                if let Some(act) = render_profiles_view(
+                    ctx,
+                    ui,
+                    &mut self.profiles_state,
+                    &self.config.profiles,
+                    &self.config.users,
+                    &self.interfaces,
+                    &statuses,
+                    &self.selected_display_ip,
+                    &self.telemetry,
+                ) {
+                    match act {
+                        ProfileAction::Start(pid) => {
+                            if let Some(p) = self.config.profiles.iter().find(|p| p.id == pid) {
+                                let _ = self.cmd_tx.send(BackendCommand::StartProfile {
+                                    profile: p.clone(),
+                                    users: self.config.users.clone(),
+                                });
+                            }
+                        }
+                        ProfileAction::Stop(pid) => {
+                            let _ = self.cmd_tx.send(BackendCommand::StopProfile { profile_id: pid });
+                        }
+                        ProfileAction::SaveProfile { profile, is_new } => {
+                            if is_new {
+                                self.config.profiles.push(profile.clone());
+                            } else if let Some(existing) =
+                                self.config.profiles.iter_mut().find(|p| p.id == profile.id)
+                            {
+                                *existing = profile.clone();
+                            }
+                            self.firewall_statuses
+                                .insert(profile.id.clone(), check_profile_firewall_rule(&profile));
+                            self.save_config();
+                        }
+                        ProfileAction::DeleteProfile(pid) => {
+                            let _ = self
+                                .cmd_tx
+                                .send(BackendCommand::StopProfile { profile_id: pid.clone() });
+                            self.config.profiles.retain(|p| p.id != pid);
+                            self.firewall_statuses.remove(&pid);
+                            self.save_config();
+                        }
+                    }
+                }
+            }
+            ActiveTab::LiveMonitor => {
+                if let Some(kick_id) = render_monitor_view(ui, &telemetry_snap) {
+                    self.telemetry.kick_session(kick_id);
+                }
+            }
+            ActiveTab::UsersAndFolders => {
+                if let Some(act) = crate::ui::users_view::render_users_view(
+                    ctx,
+                    ui,
+                    &mut self.users_state,
+                    &self.config.users,
+                ) {
+                    match act {
+                        crate::ui::users_view::UserAction::SaveUser {
+                            mut user,
+                            new_password,
+                            is_new,
+                        } => {
+                            if let Some(pwd) = new_password {
+                                match hash_password(&pwd) {
+                                    Ok(h) => {
+                                        user.password_hash = h;
+                                        user.digest_ha1_enc = self
+                                            .security
+                                            .encrypt_digest_ha1(&user.username, &pwd)
+                                            .ok();
+                                    }
+                                    Err(e) => {
+                                        self.telemetry.log(
+                                            LogLevel::Error,
+                                            None,
+                                            None,
+                                            format!("Password hash failed: {}", e),
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                            if is_new {
+                                self.config.users.push(user);
+                            } else if let Some(existing) =
+                                self.config.users.iter_mut().find(|u| u.id == user.id)
+                            {
+                                *existing = user;
+                            }
+                            self.save_config();
+                            self.telemetry.log(
+                                LogLevel::Info,
+                                None,
+                                None,
+                                "User configuration saved. Restart running profiles to apply mount/user changes.",
+                            );
+                        }
+                        crate::ui::users_view::UserAction::DeleteUser(uid) => {
+                            self.config.users.retain(|u| u.id != uid);
+                            for p in &mut self.config.profiles {
+                                p.allowed_users.retain(|id| id != &uid);
+                            }
+                            self.save_config();
+                        }
+                    }
+                }
+            }
+            ActiveTab::FirewallAndNet => {
+                if let Some(act) = render_network_view(
+                    ui,
+                    &mut self.network_state,
+                    &self.interfaces,
+                    &self.config.profiles,
+                    &self.firewall_statuses,
+                ) {
+                    match act {
+                        NetworkAction::RefreshInterfacesAndFirewall => {
+                            self.refresh_network_and_firewall();
+                        }
+                        NetworkAction::AddSubnetToWhitelist(subnet) => {
+                            if !self.config.security.allowed_cidrs.contains(&subnet) {
+                                self.config.security.allowed_cidrs.push(subnet.clone());
+                                self.security.update_config(self.config.security.clone());
+                                self.save_config();
+                                self.telemetry.log(
+                                    LogLevel::Info,
+                                    None,
+                                    None,
+                                    format!("Added subnet {} to IP Whitelist", subnet),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            ActiveTab::SecurityIp => {
+                if let Some(act) = render_security_view(
+                    ui,
+                    &mut self.security_state,
+                    &mut self.config.security,
+                    &banned_ips,
+                ) {
+                    match act {
+                        SecurityAction::SaveSecurity(sec_cfg) => {
+                            self.security.update_config(sec_cfg);
+                            self.save_config();
+                        }
+                        SecurityAction::UnbanIp(ip) => {
+                            self.security.unban_ip(ip);
+                            self.telemetry.log(
+                                LogLevel::Auth,
+                                None,
+                                Some(ip),
+                                format!("Manually unbanned IP {}", ip),
+                            );
+                        }
+                        SecurityAction::UnbanAll => {
+                            self.security.unban_all();
+                            self.telemetry.log(
+                                LogLevel::Auth,
+                                None,
+                                None,
+                                "Cleared all temporarily banned IPs",
+                            );
+                        }
+                    }
+                }
+            }
+            ActiveTab::ActivityLogs => {
+                render_logs_view(ui, &mut self.logs_state, &self.telemetry);
+            }
+            ActiveTab::Settings => {
+                if let Some(act) = render_settings_view(
+                    ui,
+                    &mut self.config.general,
+                    &self.store.data_dir,
+                    &self.store.config_path,
+                    self.startup_status_msg.as_deref(),
+                ) {
+                    match act {
+                        SettingsAction::SaveGeneral(_) => {
+                            self.save_config();
+                        }
+                        SettingsAction::ToggleWindowsStartup(enable) => {
+                            match set_windows_auto_start(enable) {
+                                Ok(()) => {
+                                    self.startup_status_msg = Some(if enable {
+                                        "Berhasil didaftarkan di Windows Startup (--minimized).".into()
+                                    } else {
+                                        "Berhasil dihapus dari Windows Startup.".into()
+                                    });
+                                    self.save_config();
+                                }
+                                Err(e) => {
+                                    self.config.general.auto_start_windows = !enable;
+                                    self.startup_status_msg =
+                                        Some(format!("Gagal mengatur Startup Registry: {}", e));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = self.cmd_tx.send(BackendCommand::Shutdown);
+    }
+}

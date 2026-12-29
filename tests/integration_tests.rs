@@ -1,0 +1,370 @@
+use protodeck::config::models::{
+    IpFilterMode, MountPermission, ProtocolKind, SecurityConfig, ServerProfile, UserAccount,
+    VirtualMount, WebDavAuthMode,
+};
+use protodeck::config::{ConfigCrypto, ConfigStore};
+use protodeck::core::auth::{hash_password, verify_password, IpBlockReason, SecurityGuard};
+use protodeck::core::manager::ServerManager;
+use protodeck::core::telemetry::TelemetryHub;
+use protodeck::core::vfs::{VfsError, VfsOp, VirtualFileSystem};
+use protodeck::network::firewall::build_netsh_add_command;
+use protodeck::network::interfaces::{check_port_available, find_free_port};
+use protodeck::servers::sftp::load_or_create_ed25519_key;
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpStream;
+
+#[test]
+fn test_config_store_and_chacha20_encryption() {
+    let dir = TempDir::new().unwrap();
+    let store = ConfigStore::in_dir(dir.path().to_path_buf()).unwrap();
+    let cfg = store.load_or_init().unwrap();
+    assert_eq!(cfg.users.len(), 1);
+    assert_eq!(cfg.profiles.len(), 3);
+    assert!(verify_password("protodeck", &cfg.users[0].password_hash));
+    assert!(!verify_password("wrong", &cfg.users[0].password_hash));
+
+    let secret = "sensitive-ha1-token";
+    let enc = store.crypto.encrypt_string(secret).unwrap();
+    assert!(enc.starts_with("enc:v1:"));
+    assert_eq!(store.crypto.decrypt_string(&enc).unwrap(), secret);
+
+    // Reload persisted config.toml
+    let reloaded = store.load_or_init().unwrap();
+    assert_eq!(reloaded.profiles.len(), 3);
+    assert_eq!(reloaded.users[0].username, "admin");
+}
+
+#[test]
+fn test_vfs_chroot_acl_windows_guards_and_atomic_cleanup() {
+    let tmp = TempDir::new().unwrap();
+    let inbox_dir = tmp.path().join("inbox");
+    let arsip_dir = tmp.path().join("arsip");
+    let drop_dir = tmp.path().join("drop");
+    fs::create_dir_all(&inbox_dir).unwrap();
+    fs::create_dir_all(&arsip_dir).unwrap();
+    fs::create_dir_all(&drop_dir).unwrap();
+
+    fs::write(arsip_dir.join("readonly.txt"), b"important").unwrap();
+    fs::write(drop_dir.join("existing.txt"), b"do-not-overwrite").unwrap();
+
+    let vfs = VirtualFileSystem::new(&[
+        VirtualMount {
+            virtual_path: "/inbox".into(),
+            host_path: inbox_dir.to_string_lossy().into(),
+            permission: MountPermission::ReadWrite,
+        },
+        VirtualMount {
+            virtual_path: "/arsip".into(),
+            host_path: arsip_dir.to_string_lossy().into(),
+            permission: MountPermission::ReadOnly,
+        },
+        VirtualMount {
+            virtual_path: "/drop".into(),
+            host_path: drop_dir.to_string_lossy().into(),
+            permission: MountPermission::UploadOnly,
+        },
+    ]);
+
+    // Virtual root lists all 3 mounts
+    let root_entries = vfs.list_dir("/").unwrap();
+    assert_eq!(root_entries.len(), 3);
+
+    // Path traversal & Windows forbidden filename guards
+    assert!(matches!(
+        vfs.resolve("/inbox/../etc/passwd"),
+        Err(VfsError::TraversalBlocked(_))
+    ));
+    assert!(matches!(
+        vfs.resolve("/inbox/CON.txt"),
+        Err(VfsError::InvalidPath(_))
+    ));
+    assert!(matches!(
+        vfs.resolve("/inbox/NUL"),
+        Err(VfsError::InvalidPath(_))
+    ));
+    assert!(matches!(
+        vfs.resolve("/inbox/bad:name*.txt"),
+        Err(VfsError::InvalidPath(_))
+    ));
+    assert!(matches!(
+        vfs.resolve("/inbox/trailing."),
+        Err(VfsError::InvalidPath(_))
+    ));
+
+    // ReadOnly ACL enforcement
+    assert!(vfs.authorize("/arsip/readonly.txt", VfsOp::Read).is_ok());
+    assert!(matches!(
+        vfs.authorize("/arsip/readonly.txt", VfsOp::Delete),
+        Err(VfsError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        vfs.prepare_atomic_upload("/arsip/new.txt"),
+        Err(VfsError::PermissionDenied(_))
+    ));
+
+    // UploadOnly ACL enforcement: create new allowed, overwrite/delete denied
+    let new_upload = vfs.prepare_atomic_upload("/drop/brand_new.txt").unwrap();
+    fs::write(&new_upload.temp_path, b"hello").unwrap();
+    new_upload.commit().unwrap();
+    assert_eq!(
+        fs::read_to_string(drop_dir.join("brand_new.txt")).unwrap(),
+        "hello"
+    );
+    assert!(matches!(
+        vfs.prepare_atomic_upload("/drop/existing.txt"),
+        Err(VfsError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        vfs.remove_file("/drop/existing.txt"),
+        Err(VfsError::PermissionDenied(_))
+    ));
+
+    // Aborted/dropped atomic upload cleans up .protodeck.part automatically
+    let temp_part_path = {
+        let aborted = vfs.prepare_atomic_upload("/inbox/interrupted.bin").unwrap();
+        fs::write(&aborted.temp_path, b"partial-data").unwrap();
+        assert!(aborted.temp_path.exists());
+        aborted.temp_path.clone()
+    };
+    assert!(!temp_part_path.exists());
+    assert!(!inbox_dir.join("interrupted.bin").exists());
+}
+
+#[test]
+fn test_security_guard_cidr_and_brute_force_autoban() {
+    let sec_cfg = SecurityConfig {
+        ip_filter_mode: IpFilterMode::AllowList,
+        allowed_cidrs: vec!["192.168.110.0/24".into(), "192.168.114.0/24".into()],
+        blocked_cidrs: vec![],
+        max_failed_attempts: 5,
+        fail_window_secs: 120,
+        ban_duration_secs: 600,
+    };
+    let guard = SecurityGuard::new(sec_cfg, ConfigCrypto::from_key([7u8; 32]));
+
+    let phone_ip: IpAddr = "192.168.110.42".parse().unwrap();
+    let office_ip: IpAddr = "192.168.114.248".parse().unwrap();
+    let stranger_ip: IpAddr = "10.99.0.1".parse().unwrap();
+
+    assert!(guard.check_ip(phone_ip).is_ok());
+    assert!(guard.check_ip(office_ip).is_ok());
+    assert_eq!(
+        guard.check_ip(stranger_ip),
+        Err(IpBlockReason::NotInWhitelist)
+    );
+
+    // 4 failures -> not banned yet; 5th failure -> auto-banned
+    for _ in 0..4 {
+        assert!(!guard.record_auth_failure(phone_ip, "admin", ProtocolKind::WebDav));
+    }
+    assert!(guard.record_auth_failure(phone_ip, "admin", ProtocolKind::WebDav));
+    assert!(matches!(
+        guard.check_ip(phone_ip),
+        Err(IpBlockReason::AutoBanned { .. })
+    ));
+    assert_eq!(guard.list_banned().len(), 1);
+
+    // Manual unban restores access
+    assert!(guard.unban_ip(phone_ip));
+    assert!(guard.check_ip(phone_ip).is_ok());
+}
+
+#[test]
+fn test_firewall_netsh_command_and_persistent_ed25519_key() {
+    let mut ftp_profile = ServerProfile::default();
+    ftp_profile.name = "FTP Anti-Drop".into();
+    ftp_profile.protocol = ProtocolKind::Ftp;
+    ftp_profile.port = 2121;
+    ftp_profile.ftp_passive_start = 50000;
+    ftp_profile.ftp_passive_end = 50050;
+
+    let cmd = build_netsh_add_command(&ftp_profile);
+    assert!(cmd.contains("localport=2121,50000-50050"));
+    assert!(cmd.contains("remoteip=any"));
+
+    let tmp = TempDir::new().unwrap();
+    let key_path = tmp.path().join("sftp_host_ed25519.key");
+    let k1 = load_or_create_ed25519_key(&key_path).unwrap();
+    let k2 = load_or_create_ed25519_key(&key_path).unwrap();
+    assert_eq!(k1.public_key().fingerprint(Default::default()), k2.public_key().fingerprint(Default::default()));
+}
+
+#[tokio::test]
+async fn test_multi_protocol_webdav_sftp_ftp_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let inbox_dir = tmp.path().join("inbox");
+    let arsip_dir = tmp.path().join("arsip");
+    fs::create_dir_all(&inbox_dir).unwrap();
+    fs::create_dir_all(&arsip_dir).unwrap();
+    fs::write(arsip_dir.join("hello.txt"), b"from-arsip").unwrap();
+
+    let crypto = ConfigCrypto::from_key([42u8; 32]);
+    let security = SecurityGuard::new(SecurityConfig::default(), crypto.clone());
+    let telemetry = TelemetryHub::new();
+    let manager = ServerManager::new(security.clone(), telemetry.clone(), tmp.path().to_path_buf());
+
+    let user = UserAccount {
+        id: "u1".into(),
+        username: "admin".into(),
+        password_hash: hash_password("secret123").unwrap(),
+        digest_ha1_enc: Some(security.encrypt_digest_ha1("admin", "secret123").unwrap()),
+        ssh_public_keys: vec![],
+        enabled: true,
+        mounts: vec![
+            VirtualMount {
+                virtual_path: "/inbox".into(),
+                host_path: inbox_dir.to_string_lossy().into(),
+                permission: MountPermission::ReadWrite,
+            },
+            VirtualMount {
+                virtual_path: "/arsip".into(),
+                host_path: arsip_dir.to_string_lossy().into(),
+                permission: MountPermission::ReadOnly,
+            },
+        ],
+    };
+
+    let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let webdav_port = find_free_port(lo, 15000).unwrap();
+    let sftp_port = find_free_port(lo, webdav_port + 1).unwrap();
+    let ftp_port = find_free_port(lo, sftp_port + 1).unwrap();
+
+    let webdav_profile = ServerProfile {
+        id: "p_webdav".into(),
+        name: "Test WebDAV".into(),
+        protocol: ProtocolKind::WebDav,
+        bind_ip: "127.0.0.1".into(),
+        port: webdav_port,
+        allowed_users: vec!["u1".into()],
+        webdav_auth_mode: WebDavAuthMode::StrictBasic,
+        enable_browser_ui: true,
+        ..ServerProfile::default()
+    };
+
+    let sftp_profile = ServerProfile {
+        id: "p_sftp".into(),
+        name: "Test SFTP".into(),
+        protocol: ProtocolKind::Sftp,
+        bind_ip: "127.0.0.1".into(),
+        port: sftp_port,
+        allowed_users: vec!["u1".into()],
+        ..ServerProfile::default()
+    };
+
+    let ftp_profile = ServerProfile {
+        id: "p_ftp".into(),
+        name: "Test FTP".into(),
+        protocol: ProtocolKind::Ftp,
+        bind_ip: "127.0.0.1".into(),
+        port: ftp_port,
+        allowed_users: vec!["u1".into()],
+        ftp_passive_start: 51000,
+        ftp_passive_end: 51020,
+        ..ServerProfile::default()
+    };
+
+    // Start all 3 protocols concurrently!
+    manager
+        .start_all(
+            vec![webdav_profile.clone(), sftp_profile.clone(), ftp_profile.clone()],
+            vec![user],
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Port conflict pre-check must detect webdav_port as busy and suggest a free port
+    let conflict = check_port_available("127.0.0.1", webdav_port);
+    assert!(!conflict.available);
+    assert!(conflict.suggested_port.is_some());
+
+    // 1. Verify WebDAV Strict Basic Auth header (critical X-plore Android fix: Basic ONLY, NO Digest!)
+    let client = reqwest::Client::new();
+    let base_url = format!("http://127.0.0.1:{}", webdav_port);
+    let unauth = client.get(format!("{}/", base_url)).send().await.unwrap();
+    assert_eq!(unauth.status(), 401);
+    let www_auth = unauth
+        .headers()
+        .get("www-authenticate")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(www_auth, "Basic realm=\"ProtoDeck\"");
+    assert!(!www_auth.contains("Digest"));
+
+    // 2. Verify WebDAV PUT -> GET -> DELETE on ReadWrite mount (/inbox)
+    let put_resp = client
+        .put(format!("{}/inbox/note.txt", base_url))
+        .basic_auth("admin", Some("secret123"))
+        .body("Halo dari Android X-plore!")
+        .send()
+        .await
+        .unwrap();
+    assert!(put_resp.status().is_success());
+
+    let get_resp = client
+        .get(format!("{}/inbox/note.txt", base_url))
+        .basic_auth("admin", Some("secret123"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), 200);
+    assert_eq!(get_resp.text().await.unwrap(), "Halo dari Android X-plore!");
+
+    // 3. Verify WebDAV ReadOnly ACL enforcement on /arsip
+    let ro_put = client
+        .put(format!("{}/arsip/hack.txt", base_url))
+        .basic_auth("admin", Some("secret123"))
+        .body("blocked")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_put.status(), 403);
+
+    // 4. Verify WebDAV Browser Upload UI (HTML response on Accept: text/html)
+    let html_resp = client
+        .get(format!("{}/inbox", base_url))
+        .header("Accept", "text/html")
+        .basic_auth("admin", Some("secret123"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_resp.status(), 200);
+    let html = html_resp.text().await.unwrap();
+    assert!(html.contains("ProtoDeck Web Upload"));
+    assert!(html.contains("note.txt"));
+
+    // 5. Verify SFTP server responds with SSH-2.0 banner
+    let mut sftp_sock = TcpStream::connect(format!("127.0.0.1:{}", sftp_port))
+        .await
+        .unwrap();
+    let mut ssh_banner = [0u8; 64];
+    let n = sftp_sock.read(&mut ssh_banner).await.unwrap();
+    let banner_str = String::from_utf8_lossy(&ssh_banner[..n]);
+    assert!(banner_str.starts_with("SSH-2.0-"), "Got banner: {}", banner_str);
+    drop(sftp_sock);
+
+    // 6. Verify FTP server responds with 220 ProtoDeck greeting
+    let mut ftp_sock = TcpStream::connect(format!("127.0.0.1:{}", ftp_port))
+        .await
+        .unwrap();
+    let mut ftp_banner = [0u8; 128];
+    let n = ftp_sock.read(&mut ftp_banner).await.unwrap();
+    let ftp_str = String::from_utf8_lossy(&ftp_banner[..n]);
+    assert!(
+        ftp_str.starts_with("220 ") && ftp_str.contains("ProtoDeck"),
+        "Got FTP banner: {}",
+        ftp_str
+    );
+    drop(ftp_sock);
+
+    // 7. Verify graceful shutdown releases ports immediately
+    manager.stop_all().await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(check_port_available("127.0.0.1", webdav_port).available);
+    assert!(check_port_available("127.0.0.1", sftp_port).available);
+    assert!(check_port_available("127.0.0.1", ftp_port).available);
+}

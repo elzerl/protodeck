@@ -1,0 +1,11 @@
+/target/
+**/*.rs.bk
+protodeck_data/
+master.key
+sftp_host_ed25519.key
+ftps_cert.pem
+ftps_key.pem
+config.toml
+config.toml.tmp
+.DS_Store
+Thumbs.db
