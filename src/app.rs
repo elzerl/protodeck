@@ -2,6 +2,8 @@ use eframe::egui;
 use egui::RichText;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
@@ -23,7 +25,7 @@ use crate::network::updater::{
     UpdateCheckResult, CURRENT_VERSION,
 };
 use crate::ui::logs_view::{render_logs_view, LogsViewState};
-use crate::ui::monitor_view::render_monitor_view;
+use crate::ui::monitor_view::{render_monitor_view, MonitorAction};
 use crate::ui::network_view::{render_network_view, NetworkAction, NetworkViewState};
 use crate::ui::profiles_view::{render_profiles_view, ProfileAction, ProfilesViewState};
 use crate::ui::security_view::{render_security_view, SecurityAction, SecurityViewState};
@@ -124,7 +126,7 @@ pub struct ProtoDeckApp {
     startup_status_msg: Option<String>,
 
     tray: Option<SystemTrayManager>,
-    allow_close: bool,
+    allow_close: Arc<AtomicBool>,
     start_hidden_pending: bool,
     last_repaint: Instant,
 }
@@ -187,7 +189,12 @@ impl ProtoDeckApp {
         let is_locked = config.general.master_password_enabled
             && config.general.master_password_hash.is_some();
 
-        let tray = SystemTrayManager::try_new();
+        let allow_close = Arc::new(AtomicBool::new(false));
+        let tray = SystemTrayManager::try_new(
+            cc.egui_ctx.clone(),
+            allow_close.clone(),
+            cmd_tx.clone(),
+        );
         let start_hidden_pending =
             (start_minimized || config.general.start_minimized) && tray.is_some();
 
@@ -222,7 +229,7 @@ impl ProtoDeckApp {
             settings_state: SettingsViewState::default(),
             startup_status_msg: None,
             tray,
-            allow_close: false,
+            allow_close,
             start_hidden_pending,
             last_repaint: Instant::now(),
         }
@@ -507,34 +514,51 @@ impl ProtoDeckApp {
                     ui.add_space(12.0);
                     ui.separator();
                     ui.add_space(6.0);
-                    ui.vertical_centered(|ui| {
-                        ui.horizontal(|ui| {
-                            let status_text = if running_count > 0 {
-                                format!(
-                                    "{} server tetap berjalan di latar belakang",
-                                    running_count
-                                )
+                    let mut exit_from_lock = false;
+                    ui.horizontal(|ui| {
+                        let status_text = if running_count > 0 {
+                            format!("{} server aktif", running_count)
+                        } else {
+                            format!("ProtoDeck v{}", CURRENT_VERSION)
+                        };
+                        status_dot_glow(
+                            ui,
+                            if running_count > 0 {
+                                colors::STATUS_ON
                             } else {
-                                format!("ProtoDeck v{}", CURRENT_VERSION)
-                            };
-                            status_dot_glow(
-                                ui,
-                                if running_count > 0 {
-                                    colors::STATUS_ON
-                                } else {
-                                    colors::STATUS_OFF
-                                },
-                                running_count > 0,
-                            );
-                            ui.label(
-                                RichText::new(status_text)
-                                    .color(colors::TEXT_MUTED)
-                                    .size(11.5),
-                            );
+                                colors::STATUS_OFF
+                            },
+                            running_count > 0,
+                        );
+                        ui.label(
+                            RichText::new(status_text)
+                                .color(colors::TEXT_MUTED)
+                                .size(11.5),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(glass_small_button("Exit App", Some(colors::STATUS_ERR)))
+                                .clicked()
+                            {
+                                exit_from_lock = true;
+                            }
                         });
                     });
+                    if exit_from_lock {
+                        self.initiate_exit(ctx);
+                    }
                 });
             });
+    }
+
+    fn initiate_exit(&mut self, ctx: &egui::Context) {
+        self.allow_close.store(true, Ordering::SeqCst);
+        if let Some(tray) = self.tray.as_mut() {
+            tray.remove_icon();
+        }
+        self.tray = None;
+        let _ = self.cmd_tx.send(BackendCommand::Shutdown);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn drain_ui_events(
@@ -640,9 +664,7 @@ impl ProtoDeckApp {
                                 None,
                                 format!("Applying ProtoDeck v{} update and restarting", latest_version),
                             );
-                            let _ = self.cmd_tx.send(BackendCommand::Shutdown);
-                            self.allow_close = true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            self.initiate_exit(ctx);
                         }
                         Err(err) => {
                             self.updater_state.is_error = true;
@@ -666,13 +688,17 @@ impl ProtoDeckApp {
     }
 
     fn handle_tray_events(&mut self, ctx: &egui::Context, statuses: &HashMap<String, ProfileRunState>) {
-        let Some(tray) = &self.tray else {
-            return;
-        };
-        while let Some(cmd) = tray.poll_command() {
+        let mut pending = Vec::new();
+        if let Some(tray) = &self.tray {
+            while let Some(cmd) = tray.poll_command() {
+                pending.push(cmd);
+            }
+        }
+        for cmd in pending {
             match cmd {
                 TrayCommand::ShowWindow => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     if self.is_locked {
                         self.lock_focus_requested = true;
@@ -699,9 +725,7 @@ impl ProtoDeckApp {
                     }
                 }
                 TrayCommand::Exit => {
-                    let _ = self.cmd_tx.send(BackendCommand::Shutdown);
-                    self.allow_close = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.initiate_exit(ctx);
                 }
             }
         }
@@ -717,10 +741,15 @@ impl eframe::App for ProtoDeckApp {
 
         // Intercept window close (X) for Minimize-to-Tray on Windows
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.config.general.minimize_to_tray && !self.allow_close && self.tray.is_some() {
+            let allow_now = self.allow_close.load(Ordering::SeqCst);
+            if self.config.general.minimize_to_tray && !allow_now && self.tray.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             } else {
+                if let Some(tray) = self.tray.as_mut() {
+                    tray.remove_icon();
+                }
+                self.tray = None;
                 let _ = self.cmd_tx.send(BackendCommand::Shutdown);
             }
         }
@@ -963,6 +992,7 @@ impl eframe::App for ProtoDeckApp {
             });
 
         // 3. LEFT SIDEBAR (Translucent Glass Rail)
+        let mut exit_from_sidebar = false;
         egui::SidePanel::left("left_sidebar")
             .exact_width(228.0)
             .resizable(false)
@@ -973,17 +1003,22 @@ impl eframe::App for ProtoDeckApp {
                     .stroke(egui::Stroke::new(1.0_f32, colors::DIVIDER)),
             )
             .show(ctx, |ui| {
-                render_sidebar(
+                exit_from_sidebar = render_sidebar(
                     ui,
                     &mut self.active_tab,
                     &self.config.profiles,
                     &statuses,
                     telemetry_snap.active_connections,
                     banned_ips.len(),
+                    self.config.general.minimize_to_tray,
                 );
             });
+        if exit_from_sidebar {
+            self.initiate_exit(ctx);
+            return;
+        }
 
-        // 4. MAIN WORKSPACE (Transparent over Aurora Backdrop)
+        // 4. MAIN WORKSPACE (Transparent over Clean Canvas)
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -1056,8 +1091,18 @@ impl eframe::App for ProtoDeckApp {
                 }
             }
             ActiveTab::LiveMonitor => {
-                if let Some(kick_id) = render_monitor_view(ui, &telemetry_snap) {
-                    self.telemetry.kick_session(kick_id);
+                if let Some(act) = render_monitor_view(ui, &telemetry_snap) {
+                    match act {
+                        MonitorAction::KickSession(kick_id) => {
+                            self.telemetry.kick_session(kick_id);
+                        }
+                        MonitorAction::KickAll => {
+                            self.telemetry.kick_all_sessions();
+                        }
+                        MonitorAction::ClearRecent => {
+                            self.telemetry.clear_recent_clients();
+                        }
+                    }
                 }
             }
             ActiveTab::UsersAndFolders => {
@@ -1340,6 +1385,10 @@ impl eframe::App for ProtoDeckApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(tray) = self.tray.as_mut() {
+            tray.remove_icon();
+        }
+        self.tray = None;
         let _ = self.cmd_tx.send(BackendCommand::Shutdown);
     }
 }

@@ -3,8 +3,10 @@ use std::collections::HashMap;
 
 use crate::config::models::ServerProfile;
 use crate::core::manager::ProfileRunState;
-use crate::ui::{colors, status_dot_glow, ActiveTab};
+use crate::ui::{colors, glass_accent_button, status_dot_glow, ActiveTab};
 
+/// Renders the left navigation rail + engine status list + bottom Exit App action.
+/// Returns `true` if the user clicked the explicit "Exit App" button.
 pub fn render_sidebar(
     ui: &mut egui::Ui,
     active_tab: &mut ActiveTab,
@@ -12,7 +14,10 @@ pub fn render_sidebar(
     statuses: &HashMap<String, ProfileRunState>,
     active_sessions_count: usize,
     banned_count: usize,
-) {
+    minimize_to_tray: bool,
+) -> bool {
+    let mut exit_clicked = false;
+
     ui.add_space(6.0);
     ui.label(
         RichText::new("NAVIGASI")
@@ -103,9 +108,7 @@ pub fn render_sidebar(
             painter.rect_filled(pill, CornerRadius::same(2), colors::ACCENT_CYAN);
         }
 
-        let text_color = if selected {
-            colors::TEXT_PRIMARY
-        } else if hovered {
+        let text_color = if selected || hovered {
             colors::TEXT_PRIMARY
         } else {
             colors::TEXT_SECONDARY
@@ -179,53 +182,90 @@ pub fn render_sidebar(
     );
     ui.add_space(6.0);
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        if profiles.is_empty() {
-            ui.label(
-                RichText::new("Belum ada profil")
-                    .color(colors::TEXT_MUTED)
-                    .italics()
-                    .size(12.0),
-            );
-        }
-        for profile in profiles {
-            let state = statuses
-                .get(&profile.id)
-                .cloned()
-                .unwrap_or(ProfileRunState::Stopped);
-            let (dot_color, active, state_tag) = match &state {
-                ProfileRunState::Running => (colors::STATUS_ON, true, "LIVE"),
-                ProfileRunState::Starting => (colors::STATUS_WARN, true, "INIT"),
-                ProfileRunState::Error(_) => (colors::STATUS_ERR, true, "ERR"),
-                ProfileRunState::Stopped => (colors::STATUS_OFF, false, "OFF"),
-            };
-            egui::Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 9))
-                .stroke(Stroke::new(1.0_f32, colors::BORDER))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(9, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        status_dot_glow(ui, dot_color, active);
-                        ui.label(
-                            RichText::new(format!("{} :{}", profile.protocol.label(), profile.port))
+    // Reserve footer height for the Exit App button so the engine list scrolls cleanly above it
+    let footer_h = 64.0_f32;
+    let list_h = (ui.available_height() - footer_h).max(60.0);
+
+    egui::ScrollArea::vertical()
+        .max_height(list_h)
+        .show(ui, |ui| {
+            if profiles.is_empty() {
+                ui.label(
+                    RichText::new("Belum ada profil")
+                        .color(colors::TEXT_MUTED)
+                        .italics()
+                        .size(12.0),
+                );
+            }
+            for profile in profiles {
+                let state = statuses
+                    .get(&profile.id)
+                    .cloned()
+                    .unwrap_or(ProfileRunState::Stopped);
+                let (dot_color, active, state_tag) = match &state {
+                    ProfileRunState::Running => (colors::STATUS_ON, true, "LIVE"),
+                    ProfileRunState::Starting => (colors::STATUS_WARN, true, "INIT"),
+                    ProfileRunState::Error(_) => (colors::STATUS_ERR, true, "ERR"),
+                    ProfileRunState::Stopped => (colors::STATUS_OFF, false, "OFF"),
+                };
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 9))
+                    .stroke(Stroke::new(1.0_f32, colors::BORDER))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(9, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            status_dot_glow(ui, dot_color, active);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} :{}",
+                                    profile.protocol.label(),
+                                    profile.port
+                                ))
                                 .color(colors::TEXT_PRIMARY)
                                 .size(12.0),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(state_tag)
-                                    .color(dot_color)
-                                    .strong()
-                                    .size(10.0),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(state_tag)
+                                            .color(dot_color)
+                                            .strong()
+                                            .size(10.0),
+                                    );
+                                },
                             );
                         });
+                        if let ProfileRunState::Error(err) = &state {
+                            ui.label(RichText::new(err).color(colors::STATUS_ERR).size(10.5));
+                        }
                     });
-                    if let ProfileRunState::Error(err) = &state {
-                        ui.label(RichText::new(err).color(colors::STATUS_ERR).size(10.5));
-                    }
-                });
-            ui.add_space(4.0);
+                ui.add_space(4.0);
+            }
+        });
+
+    // Bottom-anchored Exit App footer
+    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+        if ui
+            .add_sized(
+                egui::vec2(ui.available_width(), 32.0),
+                glass_accent_button("Exit App", colors::STATUS_ERR),
+            )
+            .on_hover_text("Hentikan semua server dan keluar penuh dari ProtoDeck")
+            .clicked()
+        {
+            exit_clicked = true;
+        }
+        ui.add_space(4.0);
+        if minimize_to_tray {
+            ui.label(
+                RichText::new("Tombol X = sembunyikan ke Tray")
+                    .color(colors::TEXT_MUTED)
+                    .size(10.5),
+            );
         }
     });
+
+    exit_clicked
 }

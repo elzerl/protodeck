@@ -791,3 +791,53 @@ fn test_master_password_config_and_verify() {
     assert!(!verify_password("salah-password", stored_hash));
 }
 
+#[test]
+fn test_telemetry_recent_clients_history_and_kick_all() {
+    use protodeck::core::telemetry::SessionStatus;
+    use tokio_util::sync::CancellationToken;
+
+    let hub = TelemetryHub::new();
+    let cancel1 = CancellationToken::new();
+    let g1 = hub.register_session(
+        "p_webdav".to_string(),
+        ProtocolKind::WebDav,
+        "192.168.110.55".parse().unwrap(),
+        "admin".to_string(),
+        cancel1.clone(),
+    );
+    g1.set_activity(SessionStatus::Uploading, Some("/inbox/photo.jpg".into()));
+    g1.add_upload(1024 * 512);
+    g1.add_download(1024 * 64);
+
+    let snap = hub.snapshot();
+    assert_eq!(snap.active_connections, 1);
+    assert_eq!(snap.total_up_bytes, 1024 * 512);
+    assert_eq!(snap.total_down_bytes, 1024 * 64);
+    assert_eq!(snap.speed_history.len(), 60);
+    assert_eq!(snap.recent_clients.len(), 1);
+    assert_eq!(
+        snap.recent_clients[0].last_file.as_deref(),
+        Some("/inbox/photo.jpg")
+    );
+
+    // Dropping SessionGuard removes active session, while recent_clients preserves 5-min history
+    drop(g1);
+    let snap2 = hub.snapshot();
+    assert_eq!(snap2.active_connections, 0);
+    assert_eq!(snap2.recent_clients.len(), 1);
+
+    // Kick all cancels active tokens
+    let cancel2 = CancellationToken::new();
+    let _g2 = hub.register_session(
+        "p_sftp".to_string(),
+        ProtocolKind::Sftp,
+        "192.168.114.20".parse().unwrap(),
+        "admin".to_string(),
+        cancel2.clone(),
+    );
+    assert_eq!(hub.kick_all_sessions(), 1);
+    assert!(cancel2.is_cancelled());
+    hub.clear_recent_clients();
+    assert!(hub.snapshot().recent_clients.is_empty());
+}
+

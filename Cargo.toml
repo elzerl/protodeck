@@ -1,6 +1,6 @@
 [package]
 name = "protodeck"
-version = "1.0.5"
+version = "1.0.6"
 edition = "2021"
 description = "ProtoDeck — Multi-Protocol File Server & Connection Manager (WebDAV, SFTP, FTP/FTPS)"
 authors = ["ProtoDeck Contributors"]
@@ -69,6 +69,7 @@ rcgen = "0.13"
 tray-icon = "0.20"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Registry",

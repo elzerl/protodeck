@@ -9,6 +9,13 @@ use protodeck::core::telemetry::{LogLevel, TelemetryHub};
 use tokio::sync::mpsc;
 
 fn main() -> Result<()> {
+    // Prevent duplicate background instances and duplicate Windows System Tray icons.
+    // If ProtoDeck is already running (even hidden in the tray), bring it to the front and exit.
+    let _single_instance = match protodeck::ui::tray::SingleInstanceGuard::acquire() {
+        Some(guard) => guard,
+        None => return Ok(()),
+    };
+
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -28,7 +35,7 @@ fn main() -> Result<()> {
         None,
         None,
         format!(
-            "ProtoDeck v1.0.5 initialized (data dir: {})",
+            "ProtoDeck v1.0.6 initialized (data dir: {})",
             store.data_dir.display()
         ),
     );
@@ -95,7 +102,7 @@ fn main() -> Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ProtoDeck v1.0.5 — Multi-Protocol File Server")
+            .with_title("ProtoDeck v1.0.6 — Multi-Protocol File Server")
             .with_inner_size([1100.0, 690.0])
             .with_min_inner_size([860.0, 540.0])
             .with_icon(std::sync::Arc::new(protodeck::ui::icon::window_icon_data())),

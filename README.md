@@ -28,14 +28,14 @@ ProtoDeck separates the `egui` UI thread from the `tokio` networking runtime usi
 
 ## Prebuilt Windows Binary
 
-- **Windows x64 portable executable (`v1.0.5`):** [dist/protodeck.exe](dist/protodeck.exe)
+- **Windows x64 portable executable (`v1.0.6`):** [dist/protodeck.exe](dist/protodeck.exe)
 - **SHA-256 checksum:** [dist/SHA256SUMS.txt](dist/SHA256SUMS.txt)
 
-### What's New in v1.0.5
-- **Centered Master Password Lock Screen:** Fixed lock screen alignment using `egui::Area` (`Align2::CENTER_CENTER`) so the frosted unlock card stays perfectly centered horizontally and vertically across all window sizes and Windows DPI scales.
-- **Clean Professional Glass UI (No Colorful Background):** Minimalist monochrome charcoal & frosted graphite glass surfaces with crisp hairline specular borders and an understated steel-blue accent — across both the desktop app and the WebDAV browser file manager.
-- **GitHub Sync Check for Updates & Auto-Update:** Automatically checks `elzerl/protodeck` on GitHub for new versions, downloads `dist/protodeck.exe` with live progress, verifies SHA-256 from `dist/SHA256SUMS.txt`, and swaps + restarts automatically.
-- **Previous features included:** Dufs-style WebDAV + `No-Auth` mode (`dufs -A`), native `netsh.exe` Windows 11 Firewall helper (zero PowerShell) + **Copy Perintah Admin**, centered window, embedded multi-resolution icon, **Uji Sendiri** diagnostics, and Win32 `MoveFileExW` atomic saves.
+### What's New in v1.0.6
+- **Single-Instance Guard & Fixed Windows System Tray:** Prevents duplicate background instances and ghost tray icons. Left-click/double-click or **Show ProtoDeck** wakes & restores the window immediately via Win32 even while hidden, and **Exit ProtoDeck** cleanly shuts down servers, removes the tray icon, and exits.
+- **Explicit "Exit App" + Clean X-to-Tray Flow:** Closing the window (`X`) quietly hides ProtoDeck to the System Tray without dropping active servers, while the dedicated **Exit App** button (in the Sidebar & Lock Screen) stops all servers and fully exits.
+- **Upgraded Live Connection Monitor:** Added 4-column frosted glass KPI cards, a real-time 30-second Upload/Download area chart, Kick/Kick All controls for active streaming sessions, and a 5-minute Recent Connected Clients table (so fast WebDAV requests from Android Chrome / X-plore are immediately visible).
+- **Previous features included:** Centered Master Password lock screen (Argon2id), clean professional monochrome glass UI, GitHub Check/Auto-Update (`elzerl/protodeck`), Dufs-style WebDAV + `No-Auth`, native `netsh.exe` Windows 11 Firewall helper, and **Uji Sendiri** diagnostics.
 
 ## Quick Start
 
