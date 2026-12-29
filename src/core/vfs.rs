@@ -415,7 +415,7 @@ impl VirtualFileSystem {
                 if !from_host.exists() {
                     return Err(VfsError::NotFound(from_vpath.to_string()));
                 }
-                fs::rename(&from_host, &to_host)?;
+                crate::config::atomic_replace_file(&from_host, &to_host)?;
                 Ok(())
             }
             _ => Err(VfsError::VirtualRootReadOnly),
@@ -493,12 +493,7 @@ impl AtomicUploadTarget {
                 self.final_path.to_string_lossy().to_string(),
             ));
         }
-        // On Windows, fs::rename fails if target exists; remove target first when overwrite is allowed.
-        #[cfg(windows)]
-        if self.allow_overwrite && self.final_path.exists() {
-            let _ = fs::remove_file(&self.final_path);
-        }
-        fs::rename(&self.temp_path, &self.final_path)?;
+        crate::config::atomic_replace_file(&self.temp_path, &self.final_path)?;
         self.committed = true;
         Ok(())
     }

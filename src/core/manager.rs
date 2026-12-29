@@ -107,6 +107,8 @@ impl ServerManager {
 
         self.set_status(&profile_id, ProfileRunState::Starting);
         let cancel = CancellationToken::new();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<std::result::Result<(), String>>();
+        let ready_tx_arc = Arc::new(parking_lot::Mutex::new(Some(ready_tx)));
 
         let ctx = ServerContext {
             profile: profile.clone(),
@@ -115,6 +117,7 @@ impl ServerManager {
             telemetry: self.telemetry.clone(),
             data_dir: self.data_dir.clone(),
             cancel: cancel.clone(),
+            ready_tx: ready_tx_arc.clone(),
         };
 
         let server: Box<dyn ServerInstance> = match profile.protocol {
@@ -130,9 +133,8 @@ impl ServerManager {
         let proto = profile.protocol;
         let pname = profile.name.clone();
 
-        self.set_status(&profile_id, ProfileRunState::Running);
-
         let handle = tokio::spawn(async move {
+            let ready_fallback = ctx.ready_tx.clone();
             let res = server.run(ctx).await;
             {
                 let mut map = inner_ref.lock().await;
@@ -140,12 +142,18 @@ impl ServerManager {
             }
             match res {
                 Ok(()) => {
+                    if let Some(tx) = ready_fallback.lock().take() {
+                        let _ = tx.send(Err("Server stopped before becoming ready".to_string()));
+                    }
                     status_tx.send_modify(|m| {
                         m.insert(pid_task.clone(), ProfileRunState::Stopped);
                     });
                 }
                 Err(err) => {
                     let msg = err.to_string();
+                    if let Some(tx) = ready_fallback.lock().take() {
+                        let _ = tx.send(Err(msg.clone()));
+                    }
                     telemetry.log(
                         LogLevel::Error,
                         Some(proto),
@@ -159,12 +167,33 @@ impl ServerManager {
             }
         });
 
-        self.inner
-            .lock()
-            .await
-            .insert(profile_id, RunningInstance { cancel, handle });
-
-        Ok(())
+        // Wait until the server actually binds its TCP port before marking it Running.
+        match tokio::time::timeout(std::time::Duration::from_secs(3), ready_rx).await {
+            Ok(Ok(Ok(()))) => {
+                self.set_status(&profile_id, ProfileRunState::Running);
+                self.inner
+                    .lock()
+                    .await
+                    .insert(profile_id, RunningInstance { cancel, handle });
+                Ok(())
+            }
+            Ok(Ok(Err(msg))) => {
+                cancel.cancel();
+                self.set_status(&profile_id, ProfileRunState::Error(msg.clone()));
+                Err(anyhow!(msg))
+            }
+            Ok(Err(_)) => {
+                let msg = "Server exited before completing startup bind".to_string();
+                self.set_status(&profile_id, ProfileRunState::Error(msg.clone()));
+                Err(anyhow!(msg))
+            }
+            Err(_) => {
+                cancel.cancel();
+                let msg = "Timeout waiting for server port bind (>3s)".to_string();
+                self.set_status(&profile_id, ProfileRunState::Error(msg.clone()));
+                Err(anyhow!(msg))
+            }
+        }
     }
 
     pub async fn stop_profile(&self, profile_id: &str) {

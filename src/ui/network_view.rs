@@ -2,16 +2,16 @@ use egui::{Color32, CornerRadius, RichText, Stroke};
 use std::collections::HashMap;
 
 use crate::config::models::ServerProfile;
-use crate::network::firewall::{
-    apply_cross_gateway_firewall_rule, build_netsh_add_command, remove_profile_firewall_rule,
-    FirewallRuleStatus,
-};
+use crate::network::firewall::{build_netsh_add_command, FirewallRuleStatus};
 use crate::network::interfaces::{check_port_available, NetworkInterfaceInfo, PortCheckResult};
 use crate::ui::{colors, pill_badge};
 
 pub enum NetworkAction {
     RefreshInterfacesAndFirewall,
     AddSubnetToWhitelist(String),
+    ApplyFirewall(String),
+    RemoveFirewall(String),
+    RunSelfTest(String),
 }
 
 #[derive(Default)]
@@ -28,6 +28,7 @@ pub fn render_network_view(
     interfaces: &[NetworkInterfaceInfo],
     profiles: &[ServerProfile],
     firewall_statuses: &HashMap<String, FirewallRuleStatus>,
+    firewall_busy: bool,
 ) -> Option<NetworkAction> {
     let mut action: Option<NetworkAction> = None;
 
@@ -61,8 +62,14 @@ pub fn render_network_view(
                     ui.horizontal(|ui| {
                         pill_badge(
                             ui,
-                            &iface.kind_hint,
-                            if iface.kind_hint == "LAN" || iface.kind_hint == "Wi-Fi" {
+                            if iface.is_default_route {
+                                "UTAMA"
+                            } else {
+                                &iface.kind_hint
+                            },
+                            if iface.is_default_route {
+                                Color32::from_rgb(22, 101, 52)
+                            } else if iface.kind_hint == "LAN" || iface.kind_hint == "Wi-Fi" {
                                 Color32::from_rgb(12, 74, 110)
                             } else {
                                 Color32::from_rgb(51, 65, 85)
@@ -72,7 +79,12 @@ pub fn render_network_view(
                         ui.monospace(RichText::new(iface.cidr_display()).color(colors::ACCENT_CYAN));
                         ui.label(RichText::new(&iface.name).color(colors::TEXT_MUTED));
                         if let Some(subnet) = iface.subnet_cidr() {
-                            if !iface.is_loopback && ui.small_button(format!("+ Whitelist {}", subnet)).clicked() {
+                            if !iface.is_loopback
+                                && !iface.is_apipa()
+                                && ui
+                                    .small_button(format!("+ Whitelist {}", subnet))
+                                    .clicked()
+                            {
                                 action = Some(NetworkAction::AddSubnetToWhitelist(subnet));
                             }
                         }
@@ -116,7 +128,7 @@ pub fn render_network_view(
 
         ui.add_space(10.0);
 
-        // 3. 1-Click Windows Firewall Manager (remoteip=any)
+        // 3. 1-Click Windows Firewall Manager (remoteip=any via PowerShell EncodedCommand)
         egui::Frame::new()
             .fill(colors::BG_CARD)
             .stroke(Stroke::new(1.0_f32, colors::BORDER))
@@ -129,7 +141,7 @@ pub fn render_network_view(
                         .size(14.0),
                 );
                 ui.label(
-                    RichText::new("Membuka akses Inbound TCP lintas segmen/gateway menggunakan UAC elevation minimal (ShellExecuteW runas) hanya untuk perintah netsh.")
+                    RichText::new("Otomatis menghapus aturan BLOCK untuk protodeck.exe dan membuat aturan Inbound ALLOW TCP (Profile Any, RemoteIP Any) melalui UAC elevation.")
                         .color(colors::TEXT_MUTED)
                         .size(12.0),
                 );
@@ -171,40 +183,39 @@ pub fn render_network_view(
 
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
+                                let btn_label = if firewall_busy {
+                                    "Memproses UAC..."
+                                } else {
+                                    "Buka Akses Lintas Gateway (Firewall)"
+                                };
                                 if ui
-                                    .button(
-                                        RichText::new("Buka Akses Lintas Gateway (Firewall)")
-                                            .color(colors::STATUS_ON)
-                                            .strong(),
+                                    .add_enabled(
+                                        !firewall_busy,
+                                        egui::Button::new(
+                                            RichText::new(btn_label)
+                                                .color(colors::STATUS_ON)
+                                                .strong(),
+                                        ),
                                     )
                                     .clicked()
                                 {
-                                    match apply_cross_gateway_firewall_rule(profile) {
-                                        Ok(m) => {
-                                            state.last_firewall_msg = Some(m);
-                                            action = Some(NetworkAction::RefreshInterfacesAndFirewall);
-                                        }
-                                        Err(e) => {
-                                            state.last_firewall_msg =
-                                                Some(format!("Firewall UAC gagal: {}", e));
-                                        }
-                                    }
+                                    action = Some(NetworkAction::ApplyFirewall(profile.id.clone()));
                                 }
-                                if ui.small_button("Hapus Rule").clicked() {
-                                    match remove_profile_firewall_rule(profile) {
-                                        Ok(m) => {
-                                            state.last_firewall_msg = Some(m);
-                                            action = Some(NetworkAction::RefreshInterfacesAndFirewall);
-                                        }
-                                        Err(e) => {
-                                            state.last_firewall_msg =
-                                                Some(format!("Gagal hapus rule: {}", e));
-                                        }
-                                    }
+                                if ui
+                                    .add_enabled(
+                                        !firewall_busy,
+                                        egui::Button::new("Hapus Rule").small(),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(NetworkAction::RemoveFirewall(profile.id.clone()));
+                                }
+                                if ui.small_button("Uji Sendiri").clicked() {
+                                    action = Some(NetworkAction::RunSelfTest(profile.id.clone()));
                                 }
                             });
 
-                            ui.collapsing("Lihat perintah netsh", |ui| {
+                            ui.collapsing("Lihat perintah netsh (setara)", |ui| {
                                 ui.monospace(build_netsh_add_command(profile));
                             });
                         });

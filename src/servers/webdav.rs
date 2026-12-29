@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use axum::{
     body::Body,
-    extract::{ConnectInfo, Multipart, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Multipart, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::any,
@@ -20,7 +20,7 @@ use dav_server::{
     DavHandler,
 };
 use futures_util::{future, stream};
-use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use rand::RngCore;
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -39,6 +39,15 @@ use crate::core::telemetry::{BandwidthLimiter, LogLevel, SessionStatus, Telemetr
 use crate::core::vfs::{AtomicUploadTarget, ResolvedPath, VfsEntry, VfsError, VfsOp, VirtualFileSystem};
 use crate::servers::{ServerContext, ServerInstance};
 
+/// RFC 3986 unreserved characters kept literal in URL path segments (so `note.txt` stays `note.txt`).
+const PATH_SEG_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect x="3" y="3" width="58" height="58" rx="14" fill="#0f172a" stroke="#38bdf8" stroke-width="4"/><path d="M16 14h18c9 0 15 5.5 15 13.5S43 41 34 41h-9v11h-9V14zm9 8v11h8.5c4.3 0 7-2.2 7-5.5S37.8 22 33.5 22H25z" fill="#38bdf8"/><circle cx="36" cy="50" r="3.6" fill="#38bdf8"/><circle cx="45" cy="50" r="3.6" fill="#22c55e"/><circle cx="53.5" cy="50" r="3.2" fill="#a855f7"/></svg>"##;
+
 pub struct WebDavServer;
 
 #[async_trait]
@@ -54,6 +63,7 @@ impl ServerInstance for WebDavServer {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .with_context(|| format!("WebDAV failed to bind {}", addr))?;
+        ctx.signal_ready(Ok(()));
 
         let prefix = ctx.profile.normalized_webdav_prefix();
         let mut dav_builder = DavHandler::<WebDavSessionCtx>::builder()
@@ -72,8 +82,10 @@ impl ServerInstance for WebDavServer {
             limiter: BandwidthLimiter::new(ctx.profile.bandwidth_limit_mbps),
         });
 
+        // Disable Axum's default 2 MB body limit so mobile browser uploads of large photos/videos succeed.
         let app = Router::new()
             .fallback(any(handle_webdav_request))
+            .layer(DefaultBodyLimit::disable())
             .with_state(state);
 
         ctx.telemetry.log(
@@ -149,8 +161,29 @@ async fn handle_webdav_request(
         return (StatusCode::FORBIDDEN, format!("Access denied: {}", reason)).into_response();
     }
 
-    // 2. Secret path prefix enforcement (if configured)
     let raw_path = req.uri().path().to_string();
+
+    // Built-in health endpoint for Uji Sendiri / self-test probe (unauthenticated, after IP filter).
+    if *req.method() == Method::GET && raw_path == "/__protodeck_health" {
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            r#"{"status":"ok","app":"ProtoDeck","protocol":"webdav"}"#,
+        )
+            .into_response();
+    }
+
+    // Inline favicon SVG so browsers don't trigger extra 401/404 noise.
+    if *req.method() == Method::GET && raw_path == "/favicon.ico" {
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "image/svg+xml")],
+            FAVICON_SVG,
+        )
+            .into_response();
+    }
+
+    // 2. Secret path prefix enforcement (if configured)
     if !state.prefix.is_empty() {
         let prefix_with_slash = format!("{}/", state.prefix);
         if raw_path != state.prefix && !raw_path.starts_with(&prefix_with_slash) {
@@ -158,8 +191,17 @@ async fn handle_webdav_request(
         }
     }
 
+    let html_client = wants_html_ui(req.headers());
+
     // 3. Authentication (Strict Basic / Digest / PrefixNoAuth)
-    let user = match authenticate_webdav(&state, client_ip, req.method(), req.uri().path(), req.headers()) {
+    let user = match authenticate_webdav(
+        &state,
+        client_ip,
+        req.method(),
+        req.uri().path(),
+        req.headers(),
+        html_client,
+    ) {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -195,10 +237,16 @@ async fn handle_webdav_request(
                 .await;
             }
         }
-        if *req.method() == Method::GET && wants_html_ui(req.headers()) {
+        if *req.method() == Method::GET && html_client {
             // Serve HTML UI only for directories (let files stream normally)
             if let Ok(meta) = vfs.metadata(&vpath) {
                 if meta.is_dir {
+                    state.ctx.telemetry.log(
+                        LogLevel::Info,
+                        Some(ProtocolKind::WebDav),
+                        Some(client_ip),
+                        format!("Browser opened '{}' (user: {})", vpath, user.username),
+                    );
                     return render_browser_ui(&state.ctx.profile.name, &state.prefix, &vpath, &vfs, &user);
                 }
             }
@@ -251,6 +299,7 @@ fn authenticate_webdav(
     method: &Method,
     uri_path: &str,
     headers: &HeaderMap,
+    html_client: bool,
 ) -> Result<UserAccount, Response> {
     match state.ctx.profile.webdav_auth_mode {
         WebDavAuthMode::PrefixNoAuth => {
@@ -289,15 +338,23 @@ fn authenticate_webdav(
                                     return Ok(user.clone());
                                 } else {
                                     record_webdav_failure(state, client_ip, username);
-                                    return Err(strict_basic_challenge());
+                                    return Err(strict_basic_challenge(html_client));
                                 }
                             }
                         }
                     }
                 }
             }
+            if !client_ip.is_loopback() {
+                state.ctx.telemetry.log(
+                    LogLevel::Auth,
+                    Some(ProtocolKind::WebDav),
+                    Some(client_ip),
+                    format!("Auth challenge (401 Basic) sent to {} for {}", client_ip, uri_path),
+                );
+            }
             // IMPORTANT for X-plore Android: send ONLY Strict Basic header, NEVER mix Digest!
-            Err(strict_basic_challenge())
+            Err(strict_basic_challenge(html_client))
         }
         WebDavAuthMode::Digest => {
             if let Some(auth_val) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
@@ -358,8 +415,40 @@ fn record_webdav_failure(state: &WebDavState, client_ip: IpAddr, username: &str)
     );
 }
 
-fn strict_basic_challenge() -> Response {
-    let mut resp = (StatusCode::UNAUTHORIZED, "Authentication required").into_response();
+fn strict_basic_challenge(wants_html: bool) -> Response {
+    let mut resp = if wants_html {
+        let html = r#"<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ProtoDeck — Login Diperlukan</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 16px; }
+  .card { max-width: 440px; background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 24px; box-shadow: 0 12px 30px rgba(0,0,0,0.4); }
+  h2 { margin-top: 0; color: #38bdf8; }
+  code { background: #0f172a; padding: 2px 6px; border-radius: 4px; color: #7dd3fc; }
+  p { color: #cbd5e1; line-height: 1.5; font-size: 14px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h2>Autentikasi Diperlukan (401)</h2>
+    <p>Masukkan username dan password akun ProtoDeck Anda pada dialog login browser.</p>
+    <p>Kredensial awal bawaan:<br>Username: <code>admin</code> &nbsp;|&nbsp; Password: <code>protodeck</code></p>
+    <p style="color:#94a3b8; font-size:13px;">Tips HP Android: Jika Anda membuka dari pemindai QR bawaan yang tidak menampilkan dialog login, salin URL lalu buka di <strong>Google Chrome</strong> atau gunakan <strong>X-plore File Manager</strong>.</p>
+  </div>
+</body>
+</html>"#;
+        let mut r = (StatusCode::UNAUTHORIZED, Html(html)).into_response();
+        r.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        r
+    } else {
+        (StatusCode::UNAUTHORIZED, "Authentication required").into_response()
+    };
     resp.headers_mut().insert(
         header::WWW_AUTHENTICATE,
         HeaderValue::from_str(&format!("Basic realm=\"{}\"", WEBDAV_REALM)).unwrap(),
@@ -418,7 +507,7 @@ fn encode_url_path(prefix: &str, vpath: &str) -> String {
     }
     for seg in vpath.split('/').filter(|s| !s.is_empty()) {
         out.push('/');
-        out.push_str(&utf8_percent_encode(seg, NON_ALPHANUMERIC).to_string());
+        out.push_str(&utf8_percent_encode(seg, PATH_SEG_ENCODE_SET).to_string());
     }
     if out.is_empty() {
         "/".to_string()
@@ -441,9 +530,6 @@ fn render_browser_ui(
 
     let can_upload = vpath != "/"
         && vfs
-            .authorize(vpath, VfsOp::CreateNew)
-            .is_ok()
-        || vfs
             .resolve(vpath)
             .map(|r| match r {
                 ResolvedPath::VirtualRoot => false,
@@ -455,7 +541,10 @@ fn render_browser_ui(
 
     let mut rows = String::new();
     if vpath != "/" {
-        let parent = vpath.rsplit_once('/').map(|(p, _)| if p.is_empty() { "/" } else { p }).unwrap_or("/");
+        let parent = vpath
+            .rsplit_once('/')
+            .map(|(p, _)| if p.is_empty() { "/" } else { p })
+            .unwrap_or("/");
         let parent_href = encode_url_path(prefix, parent);
         rows.push_str(&format!(
             "<tr><td><a href=\"{}\">📁 .. (Parent)</a></td><td>-</td><td>DIR</td></tr>",
@@ -472,33 +561,55 @@ fn render_browser_ui(
             format_size(entry.size)
         };
         let escaped_name = html_escape(&entry.name);
+        let link_html = if entry.is_dir {
+            format!("<a href=\"{href}\">{icon} {name}</a>", href = href, icon = icon, name = escaped_name)
+        } else {
+            format!(
+                "<a href=\"{href}\" download>{icon} {name}</a>",
+                href = href,
+                icon = icon,
+                name = escaped_name
+            )
+        };
         rows.push_str(&format!(
-            "<tr><td><a href=\"{}\">{} {}</a></td><td>{}</td><td>{}</td></tr>",
-            href,
-            icon,
-            escaped_name,
+            "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+            link_html,
             size_str,
             entry.permission.label()
         ));
     }
 
-    let upload_url = format!("{}?action=upload", encode_url_path(prefix, vpath));
+    let base_href = encode_url_path(prefix, vpath);
+    let upload_url = format!("{}?action=upload", base_href);
+    let mkdir_url = format!("{}?action=mkdir", base_href);
     let upload_section = if can_upload {
         format!(
             r#"
         <div class="upload-box" id="dropzone">
             <form id="uploadForm" action="{upload_url}" method="post" enctype="multipart/form-data">
-                <p><strong>Drag &amp; Drop file ke sini</strong> atau pilih file dari HP / Komputer</p>
+                <p style="margin-top:0;"><strong>Drag &amp; Drop file ke sini</strong> atau pilih file dari HP / Komputer</p>
                 <input type="file" name="file" id="fileInput" multiple required>
-                <button type="submit">Upload Sekarang</button>
+                <button type="submit" id="uploadBtn">Upload Sekarang</button>
             </form>
-            <div id="status"></div>
+            <div id="progressWrap" style="display:none; margin-top:12px;">
+                <div style="background:#0f172a; border-radius:99px; overflow:hidden; height:10px;">
+                    <div id="progressBar" style="background:#38bdf8; width:0%; height:100%; transition:width 0.1s;"></div>
+                </div>
+                <div id="status" style="margin-top:6px; font-size:13px; color:#7dd3fc;"></div>
+            </div>
+        </div>
+        <div class="mkdir-box">
+            <form action="{mkdir_url}" method="post" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                <input type="text" name="name" placeholder="Nama folder baru..." required style="flex:1; min-width:180px; background:#0f172a; border:1px solid #334155; color:#e2e8f0; padding:8px 10px; border-radius:6px;">
+                <button type="submit" style="margin-top:0;">+ Buat Folder</button>
+            </form>
         </div>
         "#,
-            upload_url = upload_url
+            upload_url = upload_url,
+            mkdir_url = mkdir_url
         )
     } else {
-        r#"<div class="notice">Pilih folder virtual (misal <code>/inbox</code>) atau folder dengan izin Write/Upload untuk mengunggah file.</div>"#.to_string()
+        r#"<div class="notice">Pilih folder virtual (misal <code>/inbox</code>) atau folder dengan izin Write/Upload untuk mengunggah file atau membuat folder.</div>"#.to_string()
     };
 
     let html = format!(
@@ -511,15 +622,17 @@ fn render_browser_ui(
 <style>
   body {{ font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 16px; }}
   .wrap {{ max-width: 900px; margin: 0 auto; }}
-  .hdr {{ display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #334155; padding-bottom: 12px; margin-bottom: 16px; }}
+  .hdr {{ display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #334155; padding-bottom: 12px; margin-bottom: 16px; gap: 12px; flex-wrap: wrap; }}
   .badge {{ background: #1e293b; border: 1px solid #38bdf8; color: #38bdf8; padding: 4px 10px; border-radius: 99px; font-size: 12px; }}
-  .upload-box {{ border: 2px dashed #38bdf8; background: #1e293b; border-radius: 10px; padding: 18px; text-align: center; margin-bottom: 18px; }}
+  .upload-box {{ border: 2px dashed #38bdf8; background: #1e293b; border-radius: 10px; padding: 18px; text-align: center; margin-bottom: 12px; }}
   .upload-box.drag {{ background: #0c4a6e; }}
+  .mkdir-box {{ background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 12px; margin-bottom: 16px; }}
   .notice {{ background: #1e293b; border-left: 4px solid #f59e0b; padding: 12px; border-radius: 6px; margin-bottom: 16px; font-size: 14px; }}
   button {{ background: #0284c7; color: #fff; border: none; padding: 8px 16px; border-radius: 6px; cursor: pointer; font-weight: 600; margin-top: 8px; }}
   button:hover {{ background: #0369a1; }}
+  button:disabled {{ opacity: 0.6; cursor: wait; }}
   table {{ width: 100%; border-collapse: collapse; background: #1e293b; border-radius: 8px; overflow: hidden; }}
-  th, td {{ text-align: left; padding: 10px 14px; border-bottom: 1px solid #334155; }}
+  th, td {{ text-align: left; padding: 10px 14px; border-bottom: 1px solid #334155; word-break: break-word; }}
   th {{ background: #0f172a; color: #94a3b8; font-size: 13px; }}
   a {{ color: #38bdf8; text-decoration: none; }}
   a:hover {{ text-decoration: underline; }}
@@ -543,10 +656,48 @@ fn render_browser_ui(
 <script>
   const dz = document.getElementById('dropzone');
   const fi = document.getElementById('fileInput');
+  const form = document.getElementById('uploadForm');
+  const btn = document.getElementById('uploadBtn');
+  const pWrap = document.getElementById('progressWrap');
+  const pBar = document.getElementById('progressBar');
+  const statusEl = document.getElementById('status');
   if (dz && fi) {{
     ['dragenter','dragover'].forEach(ev => dz.addEventListener(ev, e => {{ e.preventDefault(); dz.classList.add('drag'); }}));
     ['dragleave','drop'].forEach(ev => dz.addEventListener(ev, e => {{ e.preventDefault(); dz.classList.remove('drag'); }}));
     dz.addEventListener('drop', e => {{ fi.files = e.dataTransfer.files; }});
+  }}
+  if (form && fi) {{
+    form.addEventListener('submit', e => {{
+      if (!fi.files.length) return;
+      e.preventDefault();
+      const fd = new FormData(form);
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', form.action, true);
+      pWrap.style.display = 'block';
+      btn.disabled = true;
+      xhr.upload.onprogress = ev => {{
+        if (ev.lengthComputable) {{
+          const pct = Math.round((ev.loaded / ev.total) * 100);
+          pBar.style.width = pct + '%';
+          statusEl.textContent = 'Mengunggah... ' + pct + '%';
+        }}
+      }};
+      xhr.onload = () => {{
+        if (xhr.status >= 200 && xhr.status < 400) {{
+          pBar.style.width = '100%';
+          statusEl.textContent = 'Upload selesai! Memuat ulang...';
+          window.location.reload();
+        }} else {{
+          statusEl.textContent = 'Upload gagal (' + xhr.status + '): ' + xhr.responseText;
+          btn.disabled = false;
+        }}
+      }};
+      xhr.onerror = () => {{
+        statusEl.textContent = 'Koneksi terputus saat mengunggah.';
+        btn.disabled = false;
+      }};
+      xhr.send(fd);
+    }});
   }}
 </script>
 </body>
@@ -566,11 +717,55 @@ async fn handle_browser_post(
     vfs: Arc<VirtualFileSystem>,
     user: &UserAccount,
     vpath: &str,
-    _query: String,
+    query: String,
     client_ip: IpAddr,
     session_guard: crate::core::telemetry::SessionGuard,
     req: Request,
 ) -> Response {
+    if query.contains("action=mkdir") {
+        let body_bytes = match axum::body::to_bytes(req.into_body(), 16 * 1024).await {
+            Ok(b) => b,
+            Err(err) => {
+                return (StatusCode::BAD_REQUEST, format!("Invalid form body: {}", err))
+                    .into_response();
+            }
+        };
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let folder_name = body_str
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(k, _)| *k == "name")
+            .map(|(_, v)| {
+                let plus_fixed = v.replace('+', " ");
+                percent_decode_str(&plus_fixed).decode_utf8_lossy().trim().to_string()
+            })
+            .unwrap_or_default();
+
+        if folder_name.is_empty() {
+            return (StatusCode::BAD_REQUEST, "Nama folder kosong").into_response();
+        }
+        let target_vpath = if vpath == "/" {
+            format!("/{}", folder_name)
+        } else {
+            format!("{}/{}", vpath.trim_end_matches('/'), folder_name)
+        };
+        if let Err(err) = vfs.create_dir(&target_vpath) {
+            return (StatusCode::FORBIDDEN, format!("Gagal buat folder: {}", err)).into_response();
+        }
+        state.ctx.telemetry.log(
+            LogLevel::Transfer,
+            Some(ProtocolKind::WebDav),
+            Some(client_ip),
+            format!("Browser created folder '{}' by '{}'", target_vpath, user.username),
+        );
+        let redirect_to = encode_url_path(&state.prefix, vpath);
+        return Response::builder()
+            .status(StatusCode::SEE_OTHER)
+            .header(header::LOCATION, redirect_to)
+            .body(Body::empty())
+            .unwrap();
+    }
+
     use axum::extract::FromRequest;
     let mut multipart = match Multipart::from_request(req, &state).await {
         Ok(m) => m,

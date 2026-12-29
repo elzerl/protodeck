@@ -4,17 +4,19 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
-use crate::config::models::{AppConfig, ServerProfile, UserAccount};
+use crate::config::models::{AppConfig, SecurityConfig, ServerProfile, UserAccount};
 use crate::config::ConfigStore;
 use crate::core::auth::{hash_password, SecurityGuard};
 use crate::core::manager::ProfileRunState;
 use crate::core::telemetry::{LogLevel, TelemetryHub};
 use crate::network::firewall::{
-    check_profile_firewall_rule, set_windows_auto_start, FirewallRuleStatus,
+    apply_cross_gateway_firewall_rule, check_profile_firewall_rule, open_url_in_browser,
+    remove_profile_firewall_rule, set_windows_auto_start, FirewallRuleStatus,
 };
 use crate::network::interfaces::{
     discover_interfaces, primary_lan_ip, NetworkInterfaceInfo,
 };
+use crate::network::selftest::{run_profile_self_test, SelfTestReport};
 use crate::ui::logs_view::{render_logs_view, LogsViewState};
 use crate::ui::monitor_view::render_monitor_view;
 use crate::ui::network_view::{render_network_view, NetworkAction, NetworkViewState};
@@ -40,7 +42,26 @@ pub enum BackendCommand {
         users: Vec<UserAccount>,
     },
     StopAll,
+    RunSelfTest {
+        profile: ServerProfile,
+        users: Vec<UserAccount>,
+        security_cfg: SecurityConfig,
+        banned_count: usize,
+        display_ip: String,
+        is_running: bool,
+    },
     Shutdown,
+}
+
+#[derive(Debug)]
+pub enum UiEvent {
+    SelfTestCompleted(SelfTestReport),
+    FirewallCompleted {
+        profile_id: String,
+        message: String,
+        is_error: bool,
+        new_status: FirewallRuleStatus,
+    },
 }
 
 pub struct ProtoDeckApp {
@@ -50,11 +71,15 @@ pub struct ProtoDeckApp {
     telemetry: TelemetryHub,
     cmd_tx: mpsc::UnboundedSender<BackendCommand>,
     status_rx: watch::Receiver<HashMap<String, ProfileRunState>>,
+    ui_event_tx: mpsc::UnboundedSender<UiEvent>,
+    ui_event_rx: mpsc::UnboundedReceiver<UiEvent>,
 
     active_tab: ActiveTab,
     interfaces: Vec<NetworkInterfaceInfo>,
     selected_display_ip: String,
     firewall_statuses: HashMap<String, FirewallRuleStatus>,
+    firewall_busy: bool,
+    selftest_running: bool,
 
     profiles_state: ProfilesViewState,
     users_state: crate::ui::users_view::UsersViewState,
@@ -79,16 +104,24 @@ impl ProtoDeckApp {
         telemetry: TelemetryHub,
         cmd_tx: mpsc::UnboundedSender<BackendCommand>,
         status_rx: watch::Receiver<HashMap<String, ProfileRunState>>,
+        ui_event_tx: mpsc::UnboundedSender<UiEvent>,
+        ui_event_rx: mpsc::UnboundedReceiver<UiEvent>,
         start_minimized: bool,
     ) -> Self {
         apply_dark_theme(&cc.egui_ctx);
 
         let interfaces = discover_interfaces();
+        // Only honor saved preferred_display_ip if it still exists and is neither loopback nor APIPA.
         let selected_display_ip = config
             .general
             .preferred_display_ip
             .clone()
-            .filter(|ip| !ip.is_empty())
+            .filter(|ip| {
+                !ip.is_empty()
+                    && interfaces
+                        .iter()
+                        .any(|i| i.ip.to_string() == *ip && !i.is_loopback && !i.is_apipa())
+            })
             .unwrap_or_else(|| primary_lan_ip(&interfaces));
 
         let mut firewall_statuses = HashMap::new();
@@ -121,10 +154,14 @@ impl ProtoDeckApp {
             telemetry,
             cmd_tx,
             status_rx,
+            ui_event_tx,
+            ui_event_rx,
             active_tab: ActiveTab::Profiles,
             interfaces,
             selected_display_ip,
             firewall_statuses,
+            firewall_busy: false,
+            selftest_running: false,
             profiles_state: ProfilesViewState::default(),
             users_state: crate::ui::users_view::UsersViewState::default(),
             network_state: NetworkViewState::default(),
@@ -155,6 +192,135 @@ impl ProtoDeckApp {
         for p in &self.config.profiles {
             self.firewall_statuses
                 .insert(p.id.clone(), check_profile_firewall_rule(p));
+        }
+        if !self.interfaces.iter().any(|i| {
+            i.ip.to_string() == self.selected_display_ip && !i.is_loopback && !i.is_apipa()
+        }) {
+            self.selected_display_ip = primary_lan_ip(&self.interfaces);
+        }
+    }
+
+    fn trigger_self_test(&mut self, profile_id: &str, statuses: &HashMap<String, ProfileRunState>) {
+        let Some(profile) = self.config.profiles.iter().find(|p| p.id == profile_id).cloned() else {
+            return;
+        };
+        let is_running = statuses
+            .get(profile_id)
+            .map(|s| s.is_running())
+            .unwrap_or(false);
+        self.selftest_running = true;
+        self.profiles_state.selftest_open = true;
+        let _ = self.cmd_tx.send(BackendCommand::RunSelfTest {
+            profile,
+            users: self.config.users.clone(),
+            security_cfg: self.config.security.clone(),
+            banned_count: self.security.list_banned().len(),
+            display_ip: self.selected_display_ip.clone(),
+            is_running,
+        });
+    }
+
+    fn trigger_firewall_apply(&mut self, profile_id: &str) {
+        if self.firewall_busy {
+            return;
+        }
+        let Some(profile) = self.config.profiles.iter().find(|p| p.id == profile_id).cloned() else {
+            return;
+        };
+        self.firewall_busy = true;
+        self.network_state.last_firewall_msg =
+            Some("Menunggu konfirmasi UAC & menerapkan aturan Firewall...".to_string());
+        self.profiles_state.copied_toast = Some((
+            "Menunggu konfirmasi UAC untuk membuka Windows Firewall...".to_string(),
+            Instant::now(),
+        ));
+
+        let tx = self.ui_event_tx.clone();
+        let pid = profile.id.clone();
+        std::thread::spawn(move || {
+            let (message, is_error) = match apply_cross_gateway_firewall_rule(&profile) {
+                Ok(msg) => (msg, false),
+                Err(err) => (format!("Firewall UAC gagal: {}", err), true),
+            };
+            let new_status = check_profile_firewall_rule(&profile);
+            let _ = tx.send(UiEvent::FirewallCompleted {
+                profile_id: pid,
+                message,
+                is_error,
+                new_status,
+            });
+        });
+    }
+
+    fn trigger_firewall_remove(&mut self, profile_id: &str) {
+        if self.firewall_busy {
+            return;
+        }
+        let Some(profile) = self.config.profiles.iter().find(|p| p.id == profile_id).cloned() else {
+            return;
+        };
+        self.firewall_busy = true;
+        self.network_state.last_firewall_msg =
+            Some("Menunggu konfirmasi UAC & menghapus aturan Firewall...".to_string());
+
+        let tx = self.ui_event_tx.clone();
+        let pid = profile.id.clone();
+        std::thread::spawn(move || {
+            let (message, is_error) = match remove_profile_firewall_rule(&profile) {
+                Ok(msg) => (msg, false),
+                Err(err) => (format!("Gagal hapus rule: {}", err), true),
+            };
+            let new_status = check_profile_firewall_rule(&profile);
+            let _ = tx.send(UiEvent::FirewallCompleted {
+                profile_id: pid,
+                message,
+                is_error,
+                new_status,
+            });
+        });
+    }
+
+    fn drain_ui_events(&mut self, statuses: &HashMap<String, ProfileRunState>) {
+        while let Ok(ev) = self.ui_event_rx.try_recv() {
+            match ev {
+                UiEvent::SelfTestCompleted(report) => {
+                    self.selftest_running = false;
+                    self.profiles_state.selftest_open = true;
+                    self.profiles_state.selftest_report = Some(report);
+                }
+                UiEvent::FirewallCompleted {
+                    profile_id,
+                    message,
+                    is_error,
+                    new_status,
+                } => {
+                    self.firewall_busy = false;
+                    self.firewall_statuses.insert(profile_id.clone(), new_status);
+                    self.network_state.last_firewall_msg = Some(message.clone());
+                    self.profiles_state.copied_toast = Some((message.clone(), Instant::now()));
+                    self.telemetry.log(
+                        if is_error {
+                            LogLevel::Error
+                        } else {
+                            LogLevel::Info
+                        },
+                        None,
+                        None,
+                        message,
+                    );
+                    // Re-run self-test automatically if its modal is open for this profile
+                    if self.profiles_state.selftest_open
+                        && self
+                            .profiles_state
+                            .selftest_report
+                            .as_ref()
+                            .map(|r| r.profile_id == profile_id)
+                            .unwrap_or(false)
+                    {
+                        self.trigger_self_test(&profile_id, statuses);
+                    }
+                }
+            }
         }
     }
 
@@ -216,6 +382,7 @@ impl eframe::App for ProtoDeckApp {
         }
 
         let statuses = self.status_rx.borrow().clone();
+        self.drain_ui_events(&statuses);
         self.handle_tray_events(ctx, &statuses);
 
         let telemetry_snap = self.telemetry.snapshot();
@@ -233,7 +400,7 @@ impl eframe::App for ProtoDeckApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(
-                        RichText::new("ProtoDeck v1.0")
+                        RichText::new("ProtoDeck v1.0.1")
                             .color(colors::ACCENT_CYAN)
                             .strong()
                             .size(16.0),
@@ -358,6 +525,9 @@ impl eframe::App for ProtoDeckApp {
                     &self.config.users,
                     &self.interfaces,
                     &statuses,
+                    &self.firewall_statuses,
+                    self.firewall_busy,
+                    self.selftest_running,
                     &self.selected_display_ip,
                     &self.telemetry,
                 ) {
@@ -392,6 +562,20 @@ impl eframe::App for ProtoDeckApp {
                             self.config.profiles.retain(|p| p.id != pid);
                             self.firewall_statuses.remove(&pid);
                             self.save_config();
+                        }
+                        ProfileAction::RunSelfTest(pid) => {
+                            self.trigger_self_test(&pid, &statuses);
+                        }
+                        ProfileAction::ApplyFirewall(pid) => {
+                            self.trigger_firewall_apply(&pid);
+                        }
+                        ProfileAction::OpenInBrowser(url) => {
+                            if let Err(e) = open_url_in_browser(&url) {
+                                self.profiles_state.copied_toast = Some((
+                                    format!("Gagal membuka browser: {}", e),
+                                    Instant::now(),
+                                ));
+                            }
                         }
                     }
                 }
@@ -466,6 +650,7 @@ impl eframe::App for ProtoDeckApp {
                     &self.interfaces,
                     &self.config.profiles,
                     &self.firewall_statuses,
+                    self.firewall_busy,
                 ) {
                     match act {
                         NetworkAction::RefreshInterfacesAndFirewall => {
@@ -483,6 +668,16 @@ impl eframe::App for ProtoDeckApp {
                                     format!("Added subnet {} to IP Whitelist", subnet),
                                 );
                             }
+                        }
+                        NetworkAction::ApplyFirewall(pid) => {
+                            self.trigger_firewall_apply(&pid);
+                        }
+                        NetworkAction::RemoveFirewall(pid) => {
+                            self.trigger_firewall_remove(&pid);
+                        }
+                        NetworkAction::RunSelfTest(pid) => {
+                            self.active_tab = ActiveTab::Profiles;
+                            self.trigger_self_test(&pid, &statuses);
                         }
                     }
                 }
@@ -561,4 +756,27 @@ impl eframe::App for ProtoDeckApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = self.cmd_tx.send(BackendCommand::Shutdown);
     }
+}
+
+pub fn spawn_self_test_command(
+    tx: mpsc::UnboundedSender<UiEvent>,
+    profile: ServerProfile,
+    users: Vec<UserAccount>,
+    security_cfg: SecurityConfig,
+    banned_count: usize,
+    display_ip: String,
+    is_running: bool,
+) {
+    tokio::spawn(async move {
+        let report = run_profile_self_test(
+            profile,
+            users,
+            security_cfg,
+            banned_count,
+            display_ip,
+            is_running,
+        )
+        .await;
+        let _ = tx.send(UiEvent::SelfTestCompleted(report));
+    });
 }

@@ -42,8 +42,10 @@ fn main() -> Result<()> {
     let manager = ServerManager::new(security.clone(), telemetry.clone(), store.data_dir.clone());
     let status_rx = manager.subscribe_status();
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
+    let (ui_event_tx, ui_event_rx) = mpsc::unbounded_channel();
 
     let manager_bg = manager.clone();
+    let ui_event_tx_bg = ui_event_tx.clone();
     rt.spawn(async move {
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
@@ -59,6 +61,24 @@ fn main() -> Result<()> {
                 BackendCommand::StopAll => {
                     manager_bg.stop_all().await;
                 }
+                BackendCommand::RunSelfTest {
+                    profile,
+                    users,
+                    security_cfg,
+                    banned_count,
+                    display_ip,
+                    is_running,
+                } => {
+                    protodeck::app::spawn_self_test_command(
+                        ui_event_tx_bg.clone(),
+                        profile,
+                        users,
+                        security_cfg,
+                        banned_count,
+                        display_ip,
+                        is_running,
+                    );
+                }
                 BackendCommand::Shutdown => {
                     manager_bg.stop_all().await;
                     break;
@@ -69,9 +89,12 @@ fn main() -> Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ProtoDeck — Multi-Protocol File Server")
-            .with_inner_size([1060.0, 680.0])
-            .with_min_inner_size([860.0, 540.0]),
+            .with_title("ProtoDeck v1.0.1 — Multi-Protocol File Server")
+            .with_inner_size([1040.0, 660.0])
+            .with_min_inner_size([820.0, 520.0])
+            .with_icon(std::sync::Arc::new(protodeck::ui::icon::window_icon_data())),
+        centered: true,
+        persist_window: false,
         ..Default::default()
     };
 
@@ -87,6 +110,8 @@ fn main() -> Result<()> {
                 telemetry,
                 cmd_tx,
                 status_rx,
+                ui_event_tx,
+                ui_event_rx,
                 start_minimized,
             )))
         }),

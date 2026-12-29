@@ -53,6 +53,7 @@ impl ServerInstance for SftpServer {
         let listener = TcpListener::bind(addr)
             .await
             .with_context(|| format!("SFTP failed to bind {}", addr))?;
+        ctx.signal_ready(Ok(()));
 
         ctx.telemetry.log(
             LogLevel::Info,

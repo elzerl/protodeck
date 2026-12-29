@@ -271,7 +271,7 @@ async fn test_multi_protocol_webdav_sftp_ftp_end_to_end() {
     manager
         .start_all(
             vec![webdav_profile.clone(), sftp_profile.clone(), ftp_profile.clone()],
-            vec![user],
+            vec![user.clone()],
         )
         .await;
     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -335,7 +335,100 @@ async fn test_multi_protocol_webdav_sftp_ftp_end_to_end() {
     assert_eq!(html_resp.status(), 200);
     let html = html_resp.text().await.unwrap();
     assert!(html.contains("ProtoDeck Web Upload"));
-    assert!(html.contains("note.txt"));
+    assert!(html.contains("href=\"/inbox/note.txt\""));
+    assert!(!html.contains("note%2Etxt"));
+
+    // 4b. Verify /__protodeck_health & /favicon.ico (unauthenticated)
+    let health_resp = client
+        .get(format!("{}/__protodeck_health", base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), 200);
+    let health_body = health_resp.text().await.unwrap();
+    assert!(health_body.contains("ProtoDeck"));
+
+    let favicon_resp = client
+        .get(format!("{}/favicon.ico", base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(favicon_resp.status(), 200);
+
+    // 4c. Verify Browser ?action=mkdir
+    let mkdir_resp = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .post(format!("{}/inbox?action=mkdir", base_url))
+        .basic_auth("admin", Some("secret123"))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body("name=FotoHP")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mkdir_resp.status(), 303);
+    assert!(inbox_dir.join("FotoHP").is_dir());
+
+    // 4d. Verify Browser multipart upload > 2 MB succeeds (DefaultBodyLimit disabled)
+    let boundary = "----ProtoDeckTestBoundary";
+    let payload_size = 3 * 1024 * 1024 + 1234;
+    let mut mp_body = Vec::with_capacity(payload_size + 256);
+    mp_body.extend_from_slice(
+        format!(
+            "--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"big_mobile.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n",
+            b = boundary
+        )
+        .as_bytes(),
+    );
+    mp_body.resize(mp_body.len() + payload_size, 0xAB);
+    mp_body.extend_from_slice(format!("\r\n--{b}--\r\n", b = boundary).as_bytes());
+    let big_upload_resp = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .post(format!("{}/inbox?action=upload", base_url))
+        .basic_auth("admin", Some("secret123"))
+        .header(
+            "Content-Type",
+            format!("multipart/form-data; boundary={}", boundary),
+        )
+        .body(mp_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(big_upload_resp.status(), 303);
+    assert_eq!(
+        fs::metadata(inbox_dir.join("big_mobile.bin"))
+            .unwrap()
+            .len(),
+        payload_size as u64
+    );
+
+    // 4e. Verify Self-Test ("Uji Sendiri") passes cleanly on WebDAV, SFTP, and FTP
+    for (p, expect_proto) in [
+        (&webdav_profile, ProtocolKind::WebDav),
+        (&sftp_profile, ProtocolKind::Sftp),
+        (&ftp_profile, ProtocolKind::Ftp),
+    ] {
+        let report = protodeck::network::selftest::run_profile_self_test(
+            p.clone(),
+            vec![user.clone()],
+            SecurityConfig::default(),
+            0,
+            "127.0.0.1".to_string(),
+            true,
+        )
+        .await;
+        assert_eq!(report.protocol, expect_proto);
+        assert_eq!(
+            report.fail_count(),
+            0,
+            "Unexpected self-test failures for {:?}: {:?}",
+            expect_proto,
+            report.checks
+        );
+    }
 
     // 5. Verify SFTP server responds with SSH-2.0 banner
     let mut sftp_sock = TcpStream::connect(format!("127.0.0.1:{}", sftp_port))
@@ -367,4 +460,40 @@ async fn test_multi_protocol_webdav_sftp_ftp_end_to_end() {
     assert!(check_port_available("127.0.0.1", webdav_port).available);
     assert!(check_port_available("127.0.0.1", sftp_port).available);
     assert!(check_port_available("127.0.0.1", ftp_port).available);
+}
+
+#[test]
+fn test_config_overwrite_firewall_ps_and_icon_renderer() {
+    // ConfigStore::save must overwrite an existing config.toml cleanly multiple times
+    let dir = TempDir::new().unwrap();
+    let store = ConfigStore::in_dir(dir.path().to_path_buf()).unwrap();
+    let mut cfg = store.load_or_init().unwrap();
+    cfg.general.start_minimized = true;
+    store.save(&cfg).unwrap();
+    cfg.general.start_minimized = false;
+    store.save(&cfg).unwrap();
+    let reloaded = store.load_or_init().unwrap();
+    assert!(!reloaded.general.start_minimized);
+
+    // PowerShell Firewall script & UTF-16LE Base64 encoding
+    let mut ftp_profile = ServerProfile::default();
+    ftp_profile.name = "FTP Test".into();
+    ftp_profile.protocol = ProtocolKind::Ftp;
+    ftp_profile.port = 2121;
+    ftp_profile.ftp_passive_start = 50000;
+    ftp_profile.ftp_passive_end = 50050;
+    let exe = std::path::Path::new(r"C:\Apps\protodeck.exe");
+    let ps = protodeck::network::firewall::build_firewall_apply_powershell(&ftp_profile, Some(exe));
+    assert!(ps.contains("-Action Block"));
+    assert!(ps.contains("Remove-NetFirewallRule"));
+    assert!(ps.contains("RemoteAddress Any"));
+    assert!(ps.contains("'50000-50050'"));
+    let encoded = protodeck::network::firewall::encode_powershell_utf16le_base64("Write-Output 'OK'");
+    assert!(!encoded.is_empty());
+
+    // Procedural icon renderer exact RGBA buffer size and non-transparent pixels
+    let rgba = protodeck::ui::icon::render_app_icon_rgba(64);
+    assert_eq!(rgba.len(), 64 * 64 * 4);
+    assert!(rgba.chunks_exact(4).any(|px| px[3] > 200));
+    assert!(rgba.chunks_exact(4).any(|px| px[3] == 0)); // rounded transparent corners
 }

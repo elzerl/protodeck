@@ -1,3 +1,4 @@
+pub mod icon;
 pub mod logs_view;
 pub mod monitor_view;
 pub mod network_view;

@@ -40,8 +40,7 @@ impl SystemTrayManager {
             &exit_item,
         ]);
 
-        // Generate a crisp 32x32 cyan/slate icon programmatically (zero external image files needed!)
-        let rgba = generate_tray_rgba(32);
+        let rgba = crate::ui::icon::render_app_icon_rgba(32);
         let icon = Icon::from_rgba(rgba, 32, 32).ok()?;
 
         let tray = TrayIconBuilder::new()
@@ -92,36 +91,4 @@ impl SystemTrayManager {
     pub fn poll_command(&self) -> Option<TrayCommand> {
         None
     }
-}
-
-#[allow(dead_code)]
-fn generate_tray_rgba(size: u32) -> Vec<u8> {
-    let mut buf = vec![0u8; (size * size * 4) as usize];
-    for y in 0..size {
-        for x in 0..size {
-            let idx = ((y * size + x) * 4) as usize;
-            let border = x < 2 || y < 2 || x >= size - 2 || y >= size - 2;
-            let inner_p = (x >= 8 && x <= 12 && y >= 6 && y <= 25)
-                || (y >= 6 && y <= 10 && x >= 8 && x <= 22)
-                || (y >= 14 && y <= 17 && x >= 8 && x <= 22)
-                || (x >= 19 && x <= 23 && y >= 6 && y <= 17);
-            if inner_p {
-                buf[idx] = 56;
-                buf[idx + 1] = 189;
-                buf[idx + 2] = 248;
-                buf[idx + 3] = 255;
-            } else if border {
-                buf[idx] = 51;
-                buf[idx + 1] = 65;
-                buf[idx + 2] = 85;
-                buf[idx + 3] = 255;
-            } else {
-                buf[idx] = 15;
-                buf[idx + 1] = 23;
-                buf[idx + 2] = 42;
-                buf[idx + 3] = 255;
-            }
-        }
-    }
-    buf
 }

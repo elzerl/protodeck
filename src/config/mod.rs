@@ -129,7 +129,7 @@ impl ConfigStore {
         let serialized = toml::to_string_pretty(config)?;
         let tmp_path = self.data_dir.join("config.toml.tmp");
         fs::write(&tmp_path, serialized)?;
-        fs::rename(&tmp_path, &self.config_path)?;
+        atomic_replace_file(&tmp_path, &self.config_path)?;
         Ok(())
     }
 
@@ -221,4 +221,34 @@ impl ConfigStore {
             self.data_dir.join("ftps_key.pem"),
         )
     }
+}
+
+/// Atomically replace `dst` with `src`, working reliably on Windows even when `dst` already exists.
+#[cfg(windows)]
+pub fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let src_w: Vec<u16> = OsStr::new(src).encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = OsStr::new(dst).encode_wide().chain(Some(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
 }

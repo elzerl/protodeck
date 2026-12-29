@@ -73,6 +73,7 @@ impl ServerInstance for FtpServer {
             })
             .build()
             .map_err(|e| anyhow::anyhow!("Failed to build FTP server: {}", e))?;
+        ctx.signal_ready(Ok(()));
 
         ctx.telemetry.log(
             LogLevel::Info,

@@ -8,7 +8,9 @@ use crate::config::models::{
 };
 use crate::core::manager::ProfileRunState;
 use crate::core::telemetry::TelemetryHub;
+use crate::network::firewall::FirewallRuleStatus;
 use crate::network::interfaces::NetworkInterfaceInfo;
+use crate::network::selftest::{CheckLevel, SelfTestReport};
 use crate::ui::{colors, pill_badge};
 
 pub enum ProfileAction {
@@ -16,6 +18,9 @@ pub enum ProfileAction {
     Stop(String),
     SaveProfile { profile: ServerProfile, is_new: bool },
     DeleteProfile(String),
+    RunSelfTest(String),
+    ApplyFirewall(String),
+    OpenInBrowser(String),
 }
 
 #[derive(Default)]
@@ -24,6 +29,8 @@ pub struct ProfilesViewState {
     pub qr_modal_profile_id: Option<String>,
     pub guide_modal_profile_id: Option<String>,
     pub copied_toast: Option<(String, std::time::Instant)>,
+    pub selftest_open: bool,
+    pub selftest_report: Option<SelfTestReport>,
 }
 
 pub struct ProfileEditorModal {
@@ -74,6 +81,9 @@ pub fn render_profiles_view(
     users: &[UserAccount],
     interfaces: &[NetworkInterfaceInfo],
     statuses: &HashMap<String, ProfileRunState>,
+    firewall_statuses: &HashMap<String, FirewallRuleStatus>,
+    firewall_busy: bool,
+    selftest_running: bool,
     display_ip: &str,
     telemetry: &TelemetryHub,
 ) -> Option<ProfileAction> {
@@ -187,7 +197,7 @@ pub fn render_profiles_view(
                     ui.add_space(6.0);
 
                     // Quick-Connect URL row
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(&url)
                                 .color(colors::ACCENT_CYAN)
@@ -203,6 +213,29 @@ pub fn render_profiles_view(
                         }
                         if ui.small_button("QR").clicked() {
                             state.qr_modal_profile_id = Some(profile.id.clone());
+                        }
+                        if ui
+                            .add_enabled(
+                                !selftest_running,
+                                egui::Button::new(
+                                    RichText::new(if selftest_running {
+                                        "Menguji..."
+                                    } else {
+                                        "Uji Sendiri"
+                                    })
+                                    .color(colors::ACCENT_CYAN),
+                                )
+                                .small(),
+                            )
+                            .clicked()
+                        {
+                            action = Some(ProfileAction::RunSelfTest(profile.id.clone()));
+                        }
+                        if is_running && profile.protocol == ProtocolKind::WebDav
+                            && ui.small_button("Buka di Browser").clicked()
+                        {
+                            let local_url = profile.connect_url("127.0.0.1");
+                            action = Some(ProfileAction::OpenInBrowser(local_url));
                         }
                         if ui.small_button("X-plore Guide").clicked() {
                             state.guide_modal_profile_id = Some(profile.id.clone());
@@ -258,13 +291,66 @@ pub fn render_profiles_view(
                             .size(12.0),
                     );
 
+                    // Inline Windows 11 Firewall warning right on the running profile card
+                    if cfg!(windows) && is_running {
+                        let fw_status = firewall_statuses
+                            .get(&profile.id)
+                            .cloned()
+                            .unwrap_or(FirewallRuleStatus::Missing);
+                        if !fw_status.is_ok() {
+                            ui.add_space(6.0);
+                            egui::Frame::new()
+                                .fill(Color32::from_rgb(69, 26, 3))
+                                .stroke(Stroke::new(1.0_f32, colors::STATUS_WARN))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Windows Firewall belum terbuka ({}) — HP mungkin tidak mendapat respon.",
+                                                fw_status.label()
+                                            ))
+                                            .color(Color32::from_rgb(253, 224, 71))
+                                            .size(12.0),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                !firewall_busy,
+                                                egui::Button::new(
+                                                    RichText::new(if firewall_busy {
+                                                        "Membuka..."
+                                                    } else {
+                                                        "Buka Firewall Windows"
+                                                    })
+                                                    .color(colors::STATUS_ON)
+                                                    .strong(),
+                                                )
+                                                .small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            action = Some(ProfileAction::ApplyFirewall(
+                                                profile.id.clone(),
+                                            ));
+                                        }
+                                    });
+                                });
+                        }
+                    }
+
                     if let ProfileRunState::Error(err) = &run_state {
                         ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!("Error: {}", err))
-                                .color(colors::STATUS_ERR)
-                                .size(12.0),
-                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("Error: {}", err))
+                                    .color(colors::STATUS_ERR)
+                                    .size(12.0),
+                            );
+                            if err.contains("Suggested free port") && ui.small_button("Ganti Port").clicked() {
+                                state.editor = Some(ProfileEditorModal::edit_profile(profile));
+                            }
+                        });
                     }
                 });
 
@@ -621,6 +707,144 @@ pub fn render_profiles_view(
             }
         } else {
             state.guide_modal_profile_id = None;
+        }
+    }
+
+    // Modal: Built-in Self-Test ("Uji Sendiri") Diagnostics
+    if state.selftest_open {
+        let mut open = true;
+        egui::Window::new("Hasil Uji Sendiri (Self-Test)")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                if selftest_running {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Menjalankan uji lokal, LAN, Firewall Windows, dan folder...");
+                    });
+                } else if let Some(report) = &state.selftest_report {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&report.profile_name).strong().size(14.5));
+                        pill_badge(
+                            ui,
+                            &format!("{} PASS", report.pass_count()),
+                            Color32::from_rgb(22, 101, 52),
+                            Color32::WHITE,
+                        );
+                        if report.warn_count() > 0 {
+                            pill_badge(
+                                ui,
+                                &format!("{} WARN", report.warn_count()),
+                                Color32::from_rgb(146, 64, 14),
+                                Color32::WHITE,
+                            );
+                        }
+                        if report.fail_count() > 0 {
+                            pill_badge(
+                                ui,
+                                &format!("{} FAIL", report.fail_count()),
+                                Color32::from_rgb(153, 27, 27),
+                                Color32::WHITE,
+                            );
+                        }
+                        ui.label(
+                            RichText::new(format!("({})", report.timestamp))
+                                .color(colors::TEXT_MUTED)
+                                .size(11.5),
+                        );
+                    });
+                    ui.label(
+                        RichText::new(format!("Target URL: {}", report.tested_url))
+                            .monospace()
+                            .color(colors::ACCENT_CYAN)
+                            .size(12.0),
+                    );
+                    ui.separator();
+
+                    egui::ScrollArea::vertical()
+                        .max_height(340.0)
+                        .show(ui, |ui| {
+                            for chk in &report.checks {
+                                let (bg, fg) = match chk.level {
+                                    CheckLevel::Pass => {
+                                        (Color32::from_rgb(22, 101, 52), Color32::WHITE)
+                                    }
+                                    CheckLevel::Warn => {
+                                        (Color32::from_rgb(146, 64, 14), Color32::WHITE)
+                                    }
+                                    CheckLevel::Fail => {
+                                        (Color32::from_rgb(153, 27, 27), Color32::WHITE)
+                                    }
+                                };
+                                egui::Frame::new()
+                                    .fill(colors::BG_BASE)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            pill_badge(ui, chk.level.label(), bg, fg);
+                                            ui.label(RichText::new(&chk.title).strong());
+                                        });
+                                        ui.label(
+                                            RichText::new(&chk.detail)
+                                                .color(colors::TEXT_PRIMARY)
+                                                .size(12.0),
+                                        );
+                                        if let Some(hint) = &chk.fix_hint {
+                                            ui.label(
+                                                RichText::new(format!("Saran: {}", hint))
+                                                    .color(colors::STATUS_WARN)
+                                                    .size(11.5),
+                                            );
+                                        }
+                                    });
+                                ui.add_space(4.0);
+                            }
+                        });
+
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Uji Ulang").clicked() {
+                            action = Some(ProfileAction::RunSelfTest(report.profile_id.clone()));
+                        }
+                        if report.protocol == ProtocolKind::WebDav
+                            && ui.button("Buka di Browser PC").clicked()
+                        {
+                            if let Some(p) = profiles.iter().find(|p| p.id == report.profile_id) {
+                                action = Some(ProfileAction::OpenInBrowser(
+                                    p.connect_url("127.0.0.1"),
+                                ));
+                            }
+                        }
+                        if report.needs_firewall_fix {
+                            if ui
+                                .add_enabled(
+                                    !firewall_busy,
+                                    egui::Button::new(
+                                        RichText::new(if firewall_busy {
+                                            "Memproses UAC..."
+                                        } else {
+                                            "Buka Firewall Windows"
+                                        })
+                                        .color(colors::STATUS_ON)
+                                        .strong(),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                action =
+                                    Some(ProfileAction::ApplyFirewall(report.profile_id.clone()));
+                            }
+                        }
+                    });
+                } else {
+                    ui.label("Belum ada hasil uji.");
+                }
+            });
+        if !open {
+            state.selftest_open = false;
         }
     }
 

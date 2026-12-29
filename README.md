@@ -28,8 +28,14 @@ ProtoDeck separates the `egui` UI thread from the `tokio` networking runtime usi
 
 ## Prebuilt Windows Binary
 
-- **Windows x64 portable executable (`9.5 MB`):** [dist/protodeck.exe](dist/protodeck.exe)
+- **Windows x64 portable executable (`v1.0.1`):** [dist/protodeck.exe](dist/protodeck.exe)
 - **SHA-256 checksum:** [dist/SHA256SUMS.txt](dist/SHA256SUMS.txt)
+
+### What's New in v1.0.1
+- Window starts **centered** on screen with an embedded multi-resolution **ProtoDeck icon** (`assets/protodeck.ico`) in Explorer, Taskbar, Titlebar, and System Tray.
+- **Built-in "Uji Sendiri" (Self-Test)** diagnostics on every profile card (tests server bind, Active IP vs. OS default route, local & LAN reachability, Windows Firewall + Block rule detection, virtual mounts, and CIDR/auto-ban status).
+- **Windows 11 Firewall Fix:** Encoded PowerShell UAC helper (`ShellExecuteExW` with wait) removes Windows Defender Inbound Block rules for `protodeck.exe` and configures Allow rules for both app and TCP ports (`Profile=Any`, `RemoteAddress=Any`).
+- **WebDAV & Mobile Browser Fixes:** Disabled Axum's 2 MB body limit for large mobile uploads, fixed atomic file overwrite on Windows (`MoveFileExW`), added `?action=mkdir`, upload progress bar, `/__protodeck_health`, `/favicon.ico`, and clean RFC 3986 file URLs.
 
 ## Quick Start
 
