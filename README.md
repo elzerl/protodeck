@@ -26,6 +26,11 @@ For the complete technical specification (in Indonesian), see [PRD.md](PRD.md).
 
 ProtoDeck separates the `egui` UI thread from the `tokio` networking runtime using async channels (`mpsc` and `watch`), keeping the interface responsive during large transfers. Each server instance uses `tokio_util::sync::CancellationToken` for clean shutdown and immediate port release.
 
+## Prebuilt Windows Binary
+
+- **Windows x64 portable executable (`9.5 MB`):** [dist/protodeck.exe](dist/protodeck.exe)
+- **SHA-256 checksum:** [dist/SHA256SUMS.txt](dist/SHA256SUMS.txt)
+
 ## Quick Start
 
 ### Prerequisites
