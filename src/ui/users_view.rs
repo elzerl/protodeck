@@ -26,6 +26,7 @@ pub struct UserEditorModal {
     pub draft: UserAccount,
     pub new_password: String,
     pub new_ssh_key_input: String,
+    pub new_mount_direct_root: bool,
     pub new_mount_vpath: String,
     pub new_mount_host: String,
     pub new_mount_perm: MountPermission,
@@ -41,6 +42,7 @@ impl UserEditorModal {
             draft,
             new_password: String::new(),
             new_ssh_key_input: String::new(),
+            new_mount_direct_root: false,
             new_mount_vpath: "/inbox".to_string(),
             new_mount_host: String::new(),
             new_mount_perm: MountPermission::ReadWrite,
@@ -54,11 +56,77 @@ impl UserEditorModal {
             draft: user.clone(),
             new_password: String::new(),
             new_ssh_key_input: String::new(),
+            new_mount_direct_root: false,
             new_mount_vpath: "/share".to_string(),
             new_mount_host: String::new(),
             new_mount_perm: MountPermission::ReadWrite,
             error_msg: None,
         }
+    }
+}
+
+/// Suggests a clean, unique virtual mount path from a chosen Windows drive or folder path.
+/// Example: `D:\` -> `/drive-d`, `E:\` -> `/drive-e`, `D:\ArsipKantor` -> `/arsipkantor`.
+fn suggest_virtual_path(host_path: &str, existing: &[VirtualMount]) -> String {
+    let trimmed = host_path.trim().trim_end_matches(['\\', '/']);
+    let base = if trimmed.len() == 2 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.as_bytes()[1] == b':' {
+        format!("/drive-{}", trimmed.chars().next().unwrap().to_ascii_lowercase())
+    } else {
+        let leaf = trimmed
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("share")
+            .trim();
+        let cleaned: String = leaf
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let cleaned = cleaned.trim_matches('-');
+        if cleaned.is_empty() {
+            "/share".to_string()
+        } else {
+            format!("/{}", cleaned)
+        }
+    };
+
+    if !existing
+        .iter()
+        .any(|m| m.virtual_path.eq_ignore_ascii_case(&base))
+    {
+        return base;
+    }
+
+    for idx in 2..=99 {
+        let candidate = format!("{}-{}", base, idx);
+        if !existing
+            .iter()
+            .any(|m| m.virtual_path.eq_ignore_ascii_case(&candidate))
+        {
+            return candidate;
+        }
+    }
+    base
+}
+
+fn normalize_input_vpath(raw: &str, direct_root: bool) -> String {
+    if direct_root {
+        return "/".to_string();
+    }
+    let trimmed = raw.trim().replace('\\', "/");
+    if trimmed.is_empty() || trimmed == "/" {
+        return "/".to_string();
+    }
+    let cleaned = trimmed.trim_matches('/');
+    if cleaned.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", cleaned)
     }
 }
 
@@ -74,7 +142,7 @@ pub fn render_users_view(
         section_header(
             ui,
             "Users & Virtual Folders (ACL)",
-            Some("Petakan folder lokal ke jalur virtual (chroot/jail) dengan izin Read-Only, Upload-Only, atau Read-Write"),
+            Some("Petakan beberapa drive/folder lokal (misal /drive-d, /drive-e) atau langsung di root '/' dengan kontrol izin"),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
@@ -165,6 +233,14 @@ pub fn render_users_view(
                                         .color(colors::ACCENT_CYAN)
                                         .strong(),
                                 );
+                                if m.virtual_path == "/" {
+                                    pill_badge(
+                                        ui,
+                                        "ROOT LANGSUNG",
+                                        Color32::from_rgb(24, 52, 92),
+                                        colors::ACCENT_CYAN,
+                                    );
+                                }
                                 ui.label(RichText::new("->").color(colors::TEXT_MUTED));
                                 ui.monospace(
                                     RichText::new(&m.host_path).color(colors::TEXT_SECONDARY),
@@ -177,7 +253,7 @@ pub fn render_users_view(
                                         (Color32::from_rgb(120, 62, 14), colors::STATUS_WARN)
                                     }
                                     MountPermission::ReadOnly => {
-                                        (Color32::from_rgb(14, 64, 110), colors::ACCENT_CYAN)
+                                        (Color32::from_rgb(24, 52, 92), colors::ACCENT_CYAN)
                                     }
                                 };
                                 pill_badge(ui, m.permission.label(), pbg, pfg);
@@ -201,7 +277,7 @@ pub fn render_users_view(
         egui::Window::new(title)
             .collapsible(false)
             .resizable(true)
-            .default_width(560.0)
+            .default_width(590.0)
             .show(ctx, |ui| {
                 egui::Grid::new("user_editor_grid")
                     .num_columns(2)
@@ -233,12 +309,18 @@ pub fn render_users_view(
                     });
 
                 ui.separator();
-                ui.label(RichText::new("Virtual Folder Mounts (Chroot/Jail)").strong());
+                ui.label(RichText::new("Virtual Folder / Drive Mounts").strong());
+                ui.label(
+                    RichText::new("Tips: Untuk mount 2 drive sekaligus (misal D:\\ dan E:\\), gunakan jalur virtual berbeda seperti /drive-d & /drive-e — atau centang opsi root '/' untuk langsung tampil tanpa folder utama.")
+                        .color(colors::TEXT_MUTED)
+                        .size(11.5),
+                );
+                ui.add_space(4.0);
 
                 let mut remove_mount_idx: Option<usize> = None;
                 for (idx, mount) in editor.draft.mounts.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.monospace(&mount.virtual_path);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.monospace(RichText::new(&mount.virtual_path).color(colors::ACCENT_CYAN));
                         ui.label("->");
                         ui.monospace(&mount.host_path);
                         egui::ComboBox::from_id_salt(format!("perm_mount_{}", idx))
@@ -269,21 +351,42 @@ pub fn render_users_view(
                     editor.draft.mounts.remove(i);
                 }
 
-                ui.add_space(4.0);
+                ui.add_space(6.0);
+                if ui
+                    .checkbox(
+                        &mut editor.new_mount_direct_root,
+                        "Mount langsung di root '/' (opsional — tampil langsung tanpa folder utama seperti /inbox)",
+                    )
+                    .changed()
+                {
+                    if editor.new_mount_direct_root {
+                        editor.new_mount_vpath = "/".to_string();
+                    } else if editor.new_mount_vpath == "/" {
+                        editor.new_mount_vpath =
+                            suggest_virtual_path(&editor.new_mount_host, &editor.draft.mounts);
+                    }
+                }
+
                 ui.horizontal_wrapped(|ui| {
-                    ui.add(
+                    ui.add_enabled(
+                        !editor.new_mount_direct_root,
                         egui::TextEdit::singleline(&mut editor.new_mount_vpath)
-                            .desired_width(100.0)
-                            .hint_text("/inbox"),
+                            .desired_width(110.0)
+                            .hint_text("/drive-d atau /"),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut editor.new_mount_host)
-                            .desired_width(180.0)
-                            .hint_text("D:\\InboxHP"),
+                            .desired_width(190.0)
+                            .hint_text("D:\\ atau E:\\Arsip"),
                     );
-                    if ui.button("Pilih Folder...").clicked() {
+                    if ui.button("Pilih Folder/Drive...").clicked() {
                         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            editor.new_mount_host = dir.to_string_lossy().to_string();
+                            let chosen = dir.to_string_lossy().to_string();
+                            if !editor.new_mount_direct_root {
+                                editor.new_mount_vpath =
+                                    suggest_virtual_path(&chosen, &editor.draft.mounts);
+                            }
+                            editor.new_mount_host = chosen;
                         }
                     }
                     egui::ComboBox::from_id_salt("new_mount_perm")
@@ -310,20 +413,40 @@ pub fn render_users_view(
                         .add(glass_accent_button("+ Mount", colors::ACCENT_CYAN))
                         .clicked()
                     {
-                        let vp = editor.new_mount_vpath.trim();
                         let hp = editor.new_mount_host.trim();
-                        if !vp.is_empty() && !hp.is_empty() {
-                            let norm_vp = if vp.starts_with('/') {
-                                vp.to_string()
+                        if hp.is_empty() {
+                            editor.error_msg =
+                                Some("Pilih folder atau drive lokal terlebih dahulu.".into());
+                        } else {
+                            let norm_vp = normalize_input_vpath(
+                                &editor.new_mount_vpath,
+                                editor.new_mount_direct_root,
+                            );
+                            if editor
+                                .draft
+                                .mounts
+                                .iter()
+                                .any(|m| m.virtual_path.eq_ignore_ascii_case(&norm_vp))
+                            {
+                                editor.error_msg = Some(format!(
+                                    "Jalur virtual '{}' sudah dipakai. Gunakan nama lain (misal /drive-e) agar kedua drive tampil bersamaan.",
+                                    norm_vp
+                                ));
                             } else {
-                                format!("/{}", vp)
-                            };
-                            editor.draft.mounts.push(VirtualMount {
-                                virtual_path: norm_vp,
-                                host_path: hp.to_string(),
-                                permission: editor.new_mount_perm,
-                            });
-                            editor.new_mount_host.clear();
+                                let norm_hp = crate::core::vfs::normalize_host_root(hp)
+                                    .to_string_lossy()
+                                    .to_string();
+                                editor.draft.mounts.push(VirtualMount {
+                                    virtual_path: norm_vp,
+                                    host_path: norm_hp,
+                                    permission: editor.new_mount_perm,
+                                });
+                                editor.new_mount_host.clear();
+                                editor.new_mount_direct_root = false;
+                                editor.new_mount_vpath =
+                                    suggest_virtual_path("", &editor.draft.mounts);
+                                editor.error_msg = None;
+                            }
                         }
                     }
                 });

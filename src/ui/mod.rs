@@ -231,6 +231,23 @@ pub fn pill_badge(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
         });
 }
 
+/// Crisp rectangular version tag (not rounded pill) for neat, professional alignment.
+pub fn version_tag(ui: &mut egui::Ui, text: &str) {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
+        .stroke(Stroke::new(1.0_f32, colors::BORDER))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(text)
+                    .monospace()
+                    .color(colors::TEXT_MUTED)
+                    .size(11.0),
+            );
+        });
+}
+
 /// Accent-tinted glass button (used for primary Start, Stop, + Baru, Firewall actions).
 pub fn glass_accent_button<'a>(text: &str, accent: Color32) -> egui::Button<'a> {
     egui::Button::new(RichText::new(text).color(accent).strong())

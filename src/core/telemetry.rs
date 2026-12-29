@@ -123,6 +123,7 @@ pub struct TelemetryHub {
     recent_clients: Arc<RwLock<HashMap<ClientKey, RecentClientActivity>>>,
     logs: Arc<RwLock<VecDeque<LogEntry>>>,
     log_seq: Arc<AtomicU64>,
+    log_retention_minutes: Arc<AtomicU64>,
     log_tx: broadcast::Sender<LogEntry>,
     global_up_bytes: Arc<AtomicU64>,
     global_down_bytes: Arc<AtomicU64>,
@@ -156,6 +157,7 @@ impl TelemetryHub {
             recent_clients: Arc::new(RwLock::new(HashMap::new())),
             logs: Arc::new(RwLock::new(VecDeque::with_capacity(MAX_LOG_ENTRIES))),
             log_seq: Arc::new(AtomicU64::new(1)),
+            log_retention_minutes: Arc::new(AtomicU64::new(60)),
             log_tx,
             global_up_bytes: Arc::new(AtomicU64::new(0)),
             global_down_bytes: Arc::new(AtomicU64::new(0)),
@@ -168,6 +170,34 @@ impl TelemetryHub {
                 history,
             })),
         }
+    }
+
+    pub fn set_log_retention_minutes(&self, minutes: u64) {
+        self.log_retention_minutes.store(minutes, Ordering::Relaxed);
+        self.prune_expired_logs();
+    }
+
+    pub fn log_retention_minutes(&self) -> u64 {
+        self.log_retention_minutes.load(Ordering::Relaxed)
+    }
+
+    /// Removes log entries older than `log_retention_minutes` (when > 0). Returns count removed.
+    pub fn prune_expired_logs(&self) -> usize {
+        let mins = self.log_retention_minutes.load(Ordering::Relaxed);
+        if mins == 0 {
+            return 0;
+        }
+        let cutoff = Local::now() - chrono::Duration::minutes(mins as i64);
+        let mut logs = self.logs.write();
+        let before = logs.len();
+        while let Some(front) = logs.front() {
+            if front.timestamp < cutoff {
+                logs.pop_front();
+            } else {
+                break;
+            }
+        }
+        before.saturating_sub(logs.len())
     }
 
     pub fn log(
@@ -192,6 +222,7 @@ impl TelemetryHub {
             }
             logs.push_back(entry.clone());
         }
+        self.prune_expired_logs();
         let _ = self.log_tx.send(entry);
     }
 
@@ -464,10 +495,12 @@ impl TelemetryHub {
         let total_up_bytes = self.global_up_bytes.load(Ordering::Relaxed);
         let total_down_bytes = self.global_down_bytes.load(Ordering::Relaxed);
 
-        let (up_mbps, down_mbps, speed_history) = {
+        let (up_mbps, down_mbps, speed_history, ticked) = {
             let mut rate = self.rate_state.write();
             let elapsed = rate.last_tick.elapsed().as_secs_f64();
+            let mut ticked = false;
             if elapsed >= 0.5 {
+                ticked = true;
                 let d_up = total_up_bytes.saturating_sub(rate.last_up);
                 let d_down = total_down_bytes.saturating_sub(rate.last_down);
                 rate.up_mbps = (d_up as f64 / elapsed) / (1024.0 * 1024.0);
@@ -482,8 +515,11 @@ impl TelemetryHub {
                 rate.history.push_back(sample);
             }
             let hist: Vec<(f32, f32)> = rate.history.iter().copied().collect();
-            (rate.up_mbps, rate.down_mbps, hist)
+            (rate.up_mbps, rate.down_mbps, hist, ticked)
         };
+        if ticked {
+            self.prune_expired_logs();
+        }
 
         let mut sessions_out = Vec::new();
         {

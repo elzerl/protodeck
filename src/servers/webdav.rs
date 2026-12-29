@@ -529,14 +529,10 @@ fn render_json_listing(vpath: &str, vfs: &VirtualFileSystem) -> Response {
         Ok(e) => e,
         Err(err) => return (StatusCode::FORBIDDEN, err.to_string()).into_response(),
     };
-    let perm = if vpath == "/" {
-        None
-    } else {
-        vfs.resolve(vpath).ok().and_then(|r| match r {
-            ResolvedPath::VirtualRoot => None,
-            ResolvedPath::Host { mount, .. } => Some(mount.permission),
-        })
-    };
+    let perm = vfs.resolve(vpath).ok().and_then(|r| match r {
+        ResolvedPath::VirtualRoot => None,
+        ResolvedPath::Host { mount, .. } => Some(mount.permission),
+    });
     let can_upload = matches!(
         perm,
         Some(crate::config::models::MountPermission::UploadOnly)
@@ -583,14 +579,10 @@ fn render_browser_ui(
         Err(err) => return (StatusCode::FORBIDDEN, err.to_string()).into_response(),
     };
 
-    let dir_perm = if vpath == "/" {
-        None
-    } else {
-        vfs.resolve(vpath).ok().and_then(|r| match r {
-            ResolvedPath::VirtualRoot => None,
-            ResolvedPath::Host { mount, .. } => Some(mount.permission),
-        })
-    };
+    let dir_perm = vfs.resolve(vpath).ok().and_then(|r| match r {
+        ResolvedPath::VirtualRoot => None,
+        ResolvedPath::Host { mount, .. } => Some(mount.permission),
+    });
 
     let can_upload = matches!(
         dir_perm,

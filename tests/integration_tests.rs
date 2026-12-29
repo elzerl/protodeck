@@ -760,10 +760,13 @@ tokio = { version = "1.44" }
         4242,
         std::path::Path::new(r"C:\Tools\protodeck.exe.new"),
         std::path::Path::new(r"C:\Tools\protodeck.exe"),
+        "1.0.7",
     );
     assert!(script.contains("\r\n"));
     assert!(script.contains("PID=4242"));
     assert!(script.contains(r#"move /Y "%STAGED%" "%TARGET%""#));
+    assert!(script.contains("DisplayVersion"));
+    assert!(script.contains("1.0.7"));
     assert!(script.contains(r#"start "" "%TARGET%""#));
     assert!(script.contains(r#"del "%~f0""#));
 }
@@ -776,16 +779,19 @@ fn test_master_password_config_and_verify() {
     assert!(!cfg.general.master_password_enabled);
     assert!(cfg.general.auto_check_updates);
     assert!(!cfg.general.auto_install_updates);
+    assert_eq!(cfg.general.log_retention_minutes, 60);
 
     let hash = hash_password("kantor-rahasia-2026").unwrap();
     cfg.general.master_password_enabled = true;
     cfg.general.master_password_hash = Some(hash);
     cfg.general.auto_install_updates = true;
+    cfg.general.log_retention_minutes = 30;
     store.save(&cfg).unwrap();
 
     let reloaded = store.load_or_init().unwrap();
     assert!(reloaded.general.master_password_enabled);
     assert!(reloaded.general.auto_install_updates);
+    assert_eq!(reloaded.general.log_retention_minutes, 30);
     let stored_hash = reloaded.general.master_password_hash.as_deref().unwrap();
     assert!(verify_password("kantor-rahasia-2026", stored_hash));
     assert!(!verify_password("salah-password", stored_hash));
@@ -839,5 +845,65 @@ fn test_telemetry_recent_clients_history_and_kick_all() {
     assert!(cancel2.is_cancelled());
     hub.clear_recent_clients();
     assert!(hub.snapshot().recent_clients.is_empty());
+}
+
+#[test]
+fn test_vfs_direct_root_and_multi_drive_mounts() {
+    use protodeck::core::vfs::normalize_host_root;
+
+    // Bare Windows drive letter normalized to D:\
+    assert_eq!(normalize_host_root("D:"), std::path::PathBuf::from("D:\\"));
+    assert_eq!(normalize_host_root("E:\\"), std::path::PathBuf::from("E:\\"));
+
+    let drive_d = tempfile::tempdir().unwrap();
+    let drive_e = tempfile::tempdir().unwrap();
+    std::fs::write(drive_d.path().join("scan_d.pdf"), b"pdf-d").unwrap();
+    std::fs::write(drive_e.path().join("arsip_e.txt"), b"txt-e").unwrap();
+
+    // Case A: Direct root '/' mount + second named mount '/drive-e' simultaneously
+    let vfs = VirtualFileSystem::new(&[
+        VirtualMount {
+            virtual_path: "/".to_string(),
+            host_path: drive_d.path().to_string_lossy().to_string(),
+            permission: MountPermission::ReadWrite,
+        },
+        VirtualMount {
+            virtual_path: "/drive-e".to_string(),
+            host_path: drive_e.path().to_string_lossy().to_string(),
+            permission: MountPermission::ReadWrite,
+        },
+    ]);
+
+    let root_entries = vfs.list_dir("/").unwrap();
+    assert!(root_entries.iter().any(|e| e.name == "scan_d.pdf" && e.virtual_path == "/scan_d.pdf"));
+    assert!(root_entries.iter().any(|e| e.name == "drive-e" && e.is_dir && e.virtual_path == "/drive-e"));
+
+    // Can create folder directly in '/' without needing '/inbox'
+    vfs.create_dir("/folder_langsung").unwrap();
+    assert!(drive_d.path().join("folder_langsung").is_dir());
+
+    // Can also access & write to second drive '/drive-e'
+    let e_entries = vfs.list_dir("/drive-e").unwrap();
+    assert!(e_entries.iter().any(|e| e.name == "arsip_e.txt"));
+    vfs.create_dir("/drive-e/baru").unwrap();
+    assert!(drive_e.path().join("baru").is_dir());
+
+    // Case B: Two named drives '/drive-d' and '/drive-e' side-by-side
+    let vfs2 = VirtualFileSystem::new(&[
+        VirtualMount {
+            virtual_path: "/drive-d".to_string(),
+            host_path: drive_d.path().to_string_lossy().to_string(),
+            permission: MountPermission::ReadWrite,
+        },
+        VirtualMount {
+            virtual_path: "/drive-e".to_string(),
+            host_path: drive_e.path().to_string_lossy().to_string(),
+            permission: MountPermission::ReadOnly,
+        },
+    ]);
+    let vroot = vfs2.list_dir("/").unwrap();
+    assert_eq!(vroot.len(), 2);
+    assert!(vfs2.list_dir("/drive-d").unwrap().iter().any(|e| e.name == "scan_d.pdf"));
+    assert!(vfs2.list_dir("/drive-e").unwrap().iter().any(|e| e.name == "arsip_e.txt"));
 }
 

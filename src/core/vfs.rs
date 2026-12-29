@@ -99,23 +99,29 @@ pub struct VirtualFileSystem {
 
 impl VirtualFileSystem {
     pub fn new(mounts: &[VirtualMount]) -> Self {
+        let mut seen = std::collections::HashSet::new();
         let mut resolved: Vec<ResolvedMount> = mounts
             .iter()
             .filter_map(|m| {
                 let norm = normalize_mount_path(&m.virtual_path)?;
-                let mount_name = norm.trim_start_matches('/').to_string();
-                if mount_name.is_empty() {
+                let key = norm.to_ascii_lowercase();
+                if !seen.insert(key) {
                     return None;
                 }
+                let mount_name = if norm == "/" {
+                    "/".to_string()
+                } else {
+                    norm.trim_start_matches('/').to_string()
+                };
                 Some(ResolvedMount {
                     virtual_path: norm,
                     mount_name,
-                    host_root: PathBuf::from(&m.host_path),
+                    host_root: normalize_host_root(&m.host_path),
                     permission: m.permission,
                 })
             })
             .collect();
-        // Sort longest virtual_path first so nested mounts match most-specific mount first
+        // Sort longest virtual_path first so named mounts (e.g. /drive-e) match before direct root '/'
         resolved.sort_by(|a, b| b.virtual_path.len().cmp(&a.virtual_path.len()));
         Self { mounts: resolved }
     }
@@ -150,15 +156,15 @@ impl VirtualFileSystem {
         }
     }
 
-    /// Resolve a virtual path to either the Virtual Root or a jailed host path.
+    /// Resolve a virtual path to either a jailed host mount (including optional direct '/' root)
+    /// or the Virtual Root container when no direct '/' mount is configured.
     pub fn resolve(&self, raw_vpath: &str) -> Result<ResolvedPath, VfsError> {
         let vpath = Self::normalize_virtual_path(raw_vpath)?;
-        if vpath == "/" {
-            return Ok(ResolvedPath::VirtualRoot);
-        }
 
         for mount in &self.mounts {
-            let matched_rel = if vpath == mount.virtual_path {
+            let matched_rel = if mount.virtual_path == "/" {
+                Some(vpath.trim_start_matches('/'))
+            } else if vpath == mount.virtual_path {
                 Some("")
             } else {
                 vpath
@@ -174,6 +180,10 @@ impl VirtualFileSystem {
                     virtual_path: vpath,
                 });
             }
+        }
+
+        if vpath == "/" {
+            return Ok(ResolvedPath::VirtualRoot);
         }
 
         Err(VfsError::NotFound(vpath))
@@ -283,6 +293,9 @@ impl VirtualFileSystem {
             ResolvedPath::VirtualRoot => {
                 let mut entries = Vec::new();
                 for mount in &self.mounts {
+                    if mount.virtual_path == "/" {
+                        continue;
+                    }
                     let modified = fs::metadata(&mount.host_root)
                         .and_then(|m| m.modified())
                         .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -304,6 +317,7 @@ impl VirtualFileSystem {
                 virtual_path,
             } => {
                 let mut entries = Vec::new();
+                let mut seen_names = std::collections::HashSet::new();
                 let rd = fs::read_dir(&host_path).map_err(|e| {
                     if e.kind() == io::ErrorKind::NotFound {
                         VfsError::NotFound(virtual_path.clone())
@@ -322,12 +336,8 @@ impl VirtualFileSystem {
                     if name.ends_with(".protodeck.part") {
                         continue;
                     }
-                    let child_vpath = if virtual_path == "/" {
-                        format!("/{}", name)
-                    } else {
-                        format!("{}/{}", virtual_path, name)
-                    };
-                    // Validate symlink doesn't escape jail
+                    // Validate symlink doesn't escape jail (only canonicalize actual symlinks so
+                    // Windows drive roots like D:\ and E:\ don't reject normal folders/files)
                     let child_path = entry.path();
                     if is_escaping_symlink(&mount.host_root, &child_path) {
                         continue;
@@ -336,6 +346,12 @@ impl VirtualFileSystem {
                         Ok(m) => m,
                         Err(_) => continue,
                     };
+                    let child_vpath = if virtual_path == "/" {
+                        format!("/{}", name)
+                    } else {
+                        format!("{}/{}", virtual_path, name)
+                    };
+                    seen_names.insert(name.to_ascii_lowercase());
                     entries.push(VfsEntry {
                         name,
                         virtual_path: child_vpath,
@@ -344,6 +360,29 @@ impl VirtualFileSystem {
                         modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
                         permission: mount.permission,
                     });
+                }
+
+                // If listing direct root '/' and additional named mounts also exist (e.g. /drive-e),
+                // merge those virtual mounts into the root listing so both drives stay accessible!
+                if virtual_path == "/" {
+                    for extra in &self.mounts {
+                        if extra.virtual_path == "/" || extra.mount_name.contains('/') {
+                            continue;
+                        }
+                        if seen_names.insert(extra.mount_name.to_ascii_lowercase()) {
+                            let modified = fs::metadata(&extra.host_root)
+                                .and_then(|m| m.modified())
+                                .unwrap_or(SystemTime::UNIX_EPOCH);
+                            entries.push(VfsEntry {
+                                name: extra.mount_name.clone(),
+                                virtual_path: extra.virtual_path.clone(),
+                                is_dir: true,
+                                size: 0,
+                                modified,
+                                permission: extra.permission,
+                            });
+                        }
+                    }
                 }
 
                 entries.sort_by(|a, b| {
@@ -512,14 +551,27 @@ impl Drop for AtomicUploadTarget {
     }
 }
 
+/// Normalizes Windows host paths, ensuring bare drive letters like `"D:"` become `"D:\\"`.
+pub fn normalize_host_root(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return PathBuf::from(format!("{}\\", trimmed));
+    }
+    PathBuf::from(trimmed)
+}
+
 fn normalize_mount_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim().replace('\\', "/");
+    if trimmed.is_empty() || trimmed == "/" || trimmed == "." {
+        return Some("/".to_string());
+    }
     let parts: Vec<&str> = trimmed
         .split('/')
         .filter(|s| !s.is_empty() && *s != ".")
         .collect();
     if parts.is_empty() {
-        return None;
+        return Some("/".to_string());
     }
     for p in &parts {
         if *p == ".." || validate_windows_segment(p).is_err() {
@@ -567,20 +619,27 @@ fn resolve_jailed_host_path(host_root: &Path, rel: &str) -> Result<PathBuf, VfsE
             }
             validate_windows_segment(seg)?;
             let next = target.join(seg);
-            // If this intermediate or final path exists, canonicalize and verify it stays inside canon_root
-            if next.exists() || fs::symlink_metadata(&next).is_ok() {
-                let canon_next = fs::canonicalize(&next)
-                    .map_err(|_| VfsError::TraversalBlocked(rel.to_string()))?;
-                if !canon_next.starts_with(&canon_root) {
-                    return Err(VfsError::TraversalBlocked(rel.to_string()));
+            match fs::symlink_metadata(&next) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        let canon_next = fs::canonicalize(&next)
+                            .map_err(|_| VfsError::TraversalBlocked(rel.to_string()))?;
+                        if !canon_next.starts_with(&canon_root) {
+                            return Err(VfsError::TraversalBlocked(rel.to_string()));
+                        }
+                        target = canon_next;
+                    } else {
+                        // Normal non-symlink child under already-canonicalized jailed root
+                        target = next;
+                    }
                 }
-                target = canon_next;
-            } else {
-                // Verify parent didn't escape
-                if let Some(Component::ParentDir) = Path::new(seg).components().next() {
-                    return Err(VfsError::TraversalBlocked(rel.to_string()));
+                Err(_) => {
+                    // Non-existent destination path (e.g. new upload / MKCOL)
+                    if let Some(Component::ParentDir) = Path::new(seg).components().next() {
+                        return Err(VfsError::TraversalBlocked(rel.to_string()));
+                    }
+                    target = next;
                 }
-                target = next;
             }
         }
     }
@@ -593,6 +652,13 @@ fn resolve_jailed_host_path(host_root: &Path, rel: &str) -> Result<PathBuf, VfsE
 }
 
 fn is_escaping_symlink(host_root: &Path, child: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(child) else {
+        // Unreadable protected OS entry (e.g. System Volume Information on Windows drive root)
+        return true;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
     let Ok(canon_root) = fs::canonicalize(host_root) else {
         return true;
     };

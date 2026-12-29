@@ -117,6 +117,7 @@ pub struct GeneralConfig {
     pub master_password_hash: Option<String>,
     pub auto_check_updates: bool,
     pub auto_install_updates: bool,
+    pub log_retention_minutes: u64,
 }
 
 impl Default for GeneralConfig {
@@ -130,6 +131,7 @@ impl Default for GeneralConfig {
             master_password_hash: None,
             auto_check_updates: true,
             auto_install_updates: false,
+            log_retention_minutes: 60,
         }
     }
 }

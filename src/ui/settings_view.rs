@@ -5,7 +5,7 @@ use crate::config::models::GeneralConfig;
 use crate::network::updater::{UpdateCheckResult, CURRENT_VERSION, GITHUB_REPO, REPO_HTML_URL};
 use crate::ui::{
     colors, glass_accent_button, glass_card, glass_small_button, glass_subpanel, pill_badge,
-    section_header,
+    section_header, version_tag,
 };
 
 pub enum SettingsAction {
@@ -271,12 +271,7 @@ pub fn render_settings_view(
                             .strong()
                             .size(14.5),
                     );
-                    pill_badge(
-                        ui,
-                        &format!("v{}", CURRENT_VERSION),
-                        Color32::from_rgb(30, 38, 52),
-                        colors::TEXT_SECONDARY,
-                    );
+                    version_tag(ui, &format!("v{}", CURRENT_VERSION));
                     if let Some(res) = &updater.last_result {
                         if res.update_available {
                             pill_badge(
@@ -298,7 +293,7 @@ pub fn render_settings_view(
 
                 ui.label(
                     RichText::new(format!(
-                        "Tersinkron langsung ke github.com/{} (verifikasi SHA-256 otomatis sebelum mengganti binary).",
+                        "Distributor: Elzerl Studio  |  Sinkron langsung ke github.com/{} (verifikasi SHA-256 otomatis).",
                         GITHUB_REPO
                     ))
                     .color(colors::TEXT_MUTED)

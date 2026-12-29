@@ -29,16 +29,33 @@ impl Default for LogsViewState {
     }
 }
 
+fn retention_label(mins: u64) -> &'static str {
+    match mins {
+        0 => "Nonaktif (Manual)",
+        15 => "Tiap 15 menit",
+        30 => "Tiap 30 menit",
+        60 => "Tiap 1 jam",
+        360 => "Tiap 6 jam",
+        1440 => "Tiap 24 jam",
+        _ => "Kustom",
+    }
+}
+
+/// Renders Activity Logs with search, level filters, export, and configurable auto-cleanup cycle.
+/// Returns `Some(new_retention_minutes)` if the user changed the auto-cleanup interval.
 pub fn render_logs_view(
     ui: &mut egui::Ui,
     state: &mut LogsViewState,
     telemetry: &TelemetryHub,
-) {
+    log_retention_minutes: &mut u64,
+) -> Option<u64> {
+    let mut updated_retention = None;
+
     ui.horizontal(|ui| {
         section_header(
             ui,
             "Transfer History & Activity Logs",
-            Some("Audit koneksi, autentikasi, transfer file, dan ekspor catatan ke CSV/LOG"),
+            Some("Audit koneksi, autentikasi, transfer file, ekspor CSV/LOG, dan auto-hapus log berkala"),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
@@ -97,7 +114,7 @@ pub fn render_logs_view(
             ui.label(RichText::new("Cari:").color(colors::TEXT_MUTED));
             ui.add(
                 egui::TextEdit::singleline(&mut state.search_query)
-                    .desired_width(240.0)
+                    .desired_width(210.0)
                     .hint_text("IP, username, file..."),
             );
             ui.checkbox(&mut state.show_info, "Info");
@@ -105,6 +122,25 @@ pub fn render_logs_view(
             ui.checkbox(&mut state.show_transfer, "Transfer");
             ui.checkbox(&mut state.show_warn, "Warn");
             ui.checkbox(&mut state.show_error, "Error");
+
+            ui.separator();
+            ui.label(RichText::new("Auto-Hapus:").color(colors::TEXT_MUTED));
+            let prev_ret = *log_retention_minutes;
+            egui::ComboBox::from_id_salt("log_retention_combo")
+                .selected_text(retention_label(*log_retention_minutes))
+                .width(126.0)
+                .show_ui(ui, |ui| {
+                    for mins in [0u64, 15, 30, 60, 360, 1440] {
+                        ui.selectable_value(
+                            log_retention_minutes,
+                            mins,
+                            retention_label(mins),
+                        );
+                    }
+                });
+            if *log_retention_minutes != prev_ret {
+                updated_retention = Some(*log_retention_minutes);
+            }
         });
 
         if let Some(status) = &state.export_status {
@@ -195,4 +231,6 @@ pub fn render_logs_view(
                 });
         });
     });
+
+    updated_retention
 }

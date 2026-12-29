@@ -36,7 +36,7 @@ use crate::ui::sidebar::render_sidebar;
 use crate::ui::tray::{SystemTrayManager, TrayCommand};
 use crate::ui::{
     apply_dark_theme, colors, glass_accent_button, glass_card, glass_small_button,
-    paint_aurora_backdrop, paint_brand_emblem, pill_badge, status_dot_glow, ActiveTab,
+    paint_aurora_backdrop, paint_brand_emblem, status_dot_glow, version_tag, ActiveTab,
 };
 
 /// Commands dispatched from UI thread to decoupled Tokio backend runtime via unbounded mpsc channel.
@@ -114,8 +114,10 @@ pub struct ProtoDeckApp {
     lock_cooldown_until: Option<Instant>,
     lock_focus_requested: bool,
 
-    // GitHub updater state
+    // GitHub updater state & toast notification
     updater_state: UpdaterUiState,
+    manual_update_check: bool,
+    update_toast: Option<(String, bool, Instant)>,
 
     profiles_state: ProfilesViewState,
     users_state: crate::ui::users_view::UsersViewState,
@@ -146,6 +148,7 @@ impl ProtoDeckApp {
         start_minimized: bool,
     ) -> Self {
         apply_dark_theme(&cc.egui_ctx);
+        telemetry.set_log_retention_minutes(config.general.log_retention_minutes);
 
         let interfaces = discover_interfaces();
         // Only honor saved preferred_display_ip if it still exists and is neither loopback nor APIPA.
@@ -221,6 +224,8 @@ impl ProtoDeckApp {
             lock_cooldown_until: None,
             lock_focus_requested: is_locked,
             updater_state,
+            manual_update_check: false,
+            update_toast: None,
             profiles_state: ProfilesViewState::default(),
             users_state: crate::ui::users_view::UsersViewState::default(),
             network_state: NetworkViewState::default(),
@@ -344,6 +349,7 @@ impl ProtoDeckApp {
         if self.updater_state.checking || self.updater_state.downloading {
             return;
         }
+        self.manual_update_check = true;
         self.updater_state.checking = true;
         self.updater_state.is_error = false;
         self.updater_state.status_message = Some("Mengecek versi terbaru di GitHub...".to_string());
@@ -607,6 +613,8 @@ impl ProtoDeckApp {
                 }
                 UiEvent::UpdateCheckFinished(result) => {
                     self.updater_state.checking = false;
+                    let was_manual = self.manual_update_check;
+                    self.manual_update_check = false;
                     match result {
                         Ok(info) => {
                             let available = info.update_available;
@@ -615,10 +623,12 @@ impl ProtoDeckApp {
                             self.updater_state.is_error = false;
                             self.updater_state.last_result = Some(info.clone());
                             if available {
-                                self.updater_state.status_message = Some(format!(
+                                let msg = format!(
                                     "Versi baru v{} tersedia di GitHub (dicek {}).",
                                     latest, checked_at
-                                ));
+                                );
+                                self.updater_state.status_message = Some(msg.clone());
+                                self.update_toast = Some((msg, false, Instant::now()));
                                 self.telemetry.log(
                                     LogLevel::Info,
                                     None,
@@ -629,16 +639,26 @@ impl ProtoDeckApp {
                                     self.trigger_install_update(info);
                                 }
                             } else {
+                                let msg = format!(
+                                    "ProtoDeck sudah versi terbaru (v{}).",
+                                    CURRENT_VERSION
+                                );
                                 self.updater_state.status_message = Some(format!(
                                     "ProtoDeck sudah versi terbaru v{} (dicek {}).",
                                     CURRENT_VERSION, checked_at
                                 ));
+                                if was_manual {
+                                    self.update_toast = Some((msg, false, Instant::now()));
+                                }
                             }
                         }
                         Err(err) => {
+                            let msg = format!("Gagal cek update: {}", err);
                             self.updater_state.is_error = true;
-                            self.updater_state.status_message =
-                                Some(format!("Gagal cek update: {}", err));
+                            self.updater_state.status_message = Some(msg.clone());
+                            if was_manual {
+                                self.update_toast = Some((msg, true, Instant::now()));
+                            }
                         }
                     }
                 }
@@ -651,7 +671,7 @@ impl ProtoDeckApp {
                     staged_path,
                 } => {
                     self.updater_state.downloading = false;
-                    match launch_windows_self_replace(&staged_path) {
+                    match launch_windows_self_replace(&staged_path, &latest_version) {
                         Ok(()) => {
                             self.updater_state.is_error = false;
                             self.updater_state.status_message = Some(format!(
@@ -675,7 +695,9 @@ impl ProtoDeckApp {
                 UiEvent::UpdateFailed(err) => {
                     self.updater_state.downloading = false;
                     self.updater_state.is_error = true;
-                    self.updater_state.status_message = Some(format!("Update gagal: {}", err));
+                    let msg = format!("Update gagal: {}", err);
+                    self.updater_state.status_message = Some(msg.clone());
+                    self.update_toast = Some((msg, true, Instant::now()));
                     self.telemetry.log(
                         LogLevel::Error,
                         None,
@@ -776,119 +798,53 @@ impl eframe::App for ProtoDeckApp {
             return;
         }
 
-        // 1. TOP BAR (Clean Frosted Header)
+        // 1. TOP BAR (Minimalist Frosted Header)
         egui::TopBottomPanel::top("top_bar")
-            .exact_height(54.0)
+            .exact_height(46.0)
             .frame(
                 egui::Frame::new()
                     .fill(colors::GLASS_TOPBAR)
-                    .inner_margin(egui::Margin::symmetric(16, 8))
+                    .inner_margin(egui::Margin::symmetric(14, 6))
                     .stroke(egui::Stroke::new(1.0_f32, colors::DIVIDER)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    paint_brand_emblem(ui, 26.0);
-                    ui.add_space(4.0);
+                    paint_brand_emblem(ui, 22.0);
+                    ui.add_space(2.0);
                     ui.label(
                         RichText::new("ProtoDeck")
                             .color(colors::TEXT_PRIMARY)
                             .strong()
-                            .size(17.0),
+                            .size(15.5),
                     );
-                    pill_badge(
-                        ui,
-                        &format!("v{}", CURRENT_VERSION),
-                        egui::Color32::from_rgb(30, 38, 52),
-                        colors::TEXT_SECONDARY,
-                    );
+                    version_tag(ui, &format!("v{}", CURRENT_VERSION));
 
-                    // Subtle GitHub Update status / 1-click button
-                    let pending_update = self
-                        .updater_state
-                        .last_result
-                        .as_ref()
-                        .filter(|r| r.update_available)
-                        .cloned();
-                    if self.updater_state.downloading {
-                        let pct = self
-                            .updater_state
-                            .total_bytes
-                            .filter(|&t| t > 0)
-                            .map(|t| (self.updater_state.downloaded_bytes * 100 / t).min(100))
-                            .unwrap_or(0);
-                        pill_badge(
-                            ui,
-                            &format!("Mengunduh {}%", pct),
-                            egui::Color32::from_rgb(24, 52, 92),
-                            colors::ACCENT_CYAN,
-                        );
-                    } else if let Some(info) = pending_update {
-                        if ui
-                            .add(glass_small_button(
-                                &format!("Update v{}", info.latest_version),
-                                Some(colors::STATUS_ON),
-                            ))
-                            .clicked()
-                        {
-                            self.trigger_install_update(info);
-                        }
-                    } else if ui
-                        .add_enabled(
-                            !self.updater_state.checking,
-                            glass_small_button(
-                                if self.updater_state.checking {
-                                    "Cek Update..."
-                                } else {
-                                    "Cek Update"
-                                },
-                                None,
-                            ),
+                    ui.separator();
+
+                    ui.label(RichText::new("IP").color(colors::TEXT_MUTED).size(11.5));
+                    egui::ComboBox::from_id_salt("active_ip_selector")
+                        .width(142.0)
+                        .selected_text(
+                            RichText::new(&self.selected_display_ip)
+                                .monospace()
+                                .color(colors::ACCENT_CYAN)
+                                .size(12.5),
                         )
-                        .clicked()
-                    {
-                        self.trigger_check_updates();
-                    }
-
-                    ui.add_space(6.0);
-
-                    // Frosted IP selector pill
-                    egui::Frame::new()
-                        .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 10))
-                        .stroke(egui::Stroke::new(1.0_f32, colors::BORDER))
-                        .corner_radius(egui::CornerRadius::same(9))
-                        .inner_margin(egui::Margin::symmetric(10, 3))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Active IP")
-                                        .color(colors::TEXT_MUTED)
-                                        .size(12.0),
-                                );
-                                egui::ComboBox::from_id_salt("active_ip_selector")
-                                    .selected_text(
-                                        RichText::new(&self.selected_display_ip)
-                                            .monospace()
-                                            .color(colors::ACCENT_CYAN)
-                                            .strong(),
+                        .show_ui(ui, |ui| {
+                            for iface in &self.interfaces {
+                                let ip_str = iface.ip.to_string();
+                                if ui
+                                    .selectable_value(
+                                        &mut self.selected_display_ip,
+                                        ip_str.clone(),
+                                        iface.display_label(),
                                     )
-                                    .show_ui(ui, |ui| {
-                                        for iface in &self.interfaces {
-                                            let ip_str = iface.ip.to_string();
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.selected_display_ip,
-                                                    ip_str.clone(),
-                                                    iface.display_label(),
-                                                )
-                                                .changed()
-                                            {
-                                                self.config.general.preferred_display_ip =
-                                                    Some(ip_str);
-                                                self.save_config();
-                                            }
-                                        }
-                                    });
-                            });
+                                    .changed()
+                                {
+                                    self.config.general.preferred_display_ip = Some(ip_str);
+                                    self.save_config();
+                                }
+                            }
                         });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -898,14 +854,59 @@ impl eframe::App for ProtoDeckApp {
                         {
                             self.lock_app();
                         }
+
+                        // Compact GitHub update control
+                        let pending_update = self
+                            .updater_state
+                            .last_result
+                            .as_ref()
+                            .filter(|r| r.update_available)
+                            .cloned();
+                        if self.updater_state.downloading {
+                            let pct = self
+                                .updater_state
+                                .total_bytes
+                                .filter(|&t| t > 0)
+                                .map(|t| (self.updater_state.downloaded_bytes * 100 / t).min(100))
+                                .unwrap_or(0);
+                            version_tag(ui, &format!("Mengunduh {}%", pct));
+                        } else if let Some(info) = pending_update {
+                            if ui
+                                .add(glass_small_button(
+                                    &format!("Update v{}", info.latest_version),
+                                    Some(colors::STATUS_ON),
+                                ))
+                                .clicked()
+                            {
+                                self.trigger_install_update(info);
+                            }
+                        } else if ui
+                            .add_enabled(
+                                !self.updater_state.checking,
+                                glass_small_button(
+                                    if self.updater_state.checking {
+                                        "Mengecek..."
+                                    } else {
+                                        "Cek Update"
+                                    },
+                                    None,
+                                ),
+                            )
+                            .clicked()
+                        {
+                            self.trigger_check_updates();
+                        }
+
+                        ui.separator();
+
                         if ui
-                            .add(glass_accent_button("Stop All", colors::STATUS_ERR))
+                            .add(glass_small_button("Stop All", Some(colors::STATUS_ERR)))
                             .clicked()
                         {
                             let _ = self.cmd_tx.send(BackendCommand::StopAll);
                         }
                         if ui
-                            .add(glass_accent_button("Start All", colors::STATUS_ON))
+                            .add(glass_small_button("Start All", Some(colors::STATUS_ON)))
                             .clicked()
                         {
                             let _ = self.cmd_tx.send(BackendCommand::StartAll {
@@ -916,6 +917,60 @@ impl eframe::App for ProtoDeckApp {
                     });
                 });
             });
+
+        // Floating frosted notification toast for update checks (auto-hides after 5s)
+        let mut dismiss_toast = false;
+        let mut trigger_update_from_toast: Option<UpdateCheckResult> = None;
+        if let Some((msg, is_err, ts)) = &self.update_toast {
+            if ts.elapsed() > Duration::from_secs(5) {
+                dismiss_toast = true;
+            } else {
+                let accent = if *is_err {
+                    colors::STATUS_ERR
+                } else {
+                    colors::STATUS_ON
+                };
+                let pending = self
+                    .updater_state
+                    .last_result
+                    .as_ref()
+                    .filter(|r| r.update_available)
+                    .cloned();
+                egui::Area::new(egui::Id::new("protodeck_update_toast"))
+                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 54.0))
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        glass_card(ui, Some(accent), |ui| {
+                            ui.horizontal(|ui| {
+                                status_dot_glow(ui, accent, true);
+                                ui.label(
+                                    RichText::new(msg)
+                                        .color(colors::TEXT_PRIMARY)
+                                        .size(12.5),
+                                );
+                                if let Some(info) = pending {
+                                    if ui
+                                        .add(glass_small_button("Update", Some(colors::STATUS_ON)))
+                                        .clicked()
+                                    {
+                                        trigger_update_from_toast = Some(info);
+                                        dismiss_toast = true;
+                                    }
+                                }
+                                if ui.add(glass_small_button("×", None)).clicked() {
+                                    dismiss_toast = true;
+                                }
+                            });
+                        });
+                    });
+            }
+        }
+        if dismiss_toast {
+            self.update_toast = None;
+        }
+        if let Some(info) = trigger_update_from_toast {
+            self.trigger_install_update(info);
+        }
 
         // 2. BOTTOM STATUS BAR (Frosted Telemetry Strip)
         egui::TopBottomPanel::bottom("status_bar")
@@ -1236,7 +1291,15 @@ impl eframe::App for ProtoDeckApp {
                 }
             }
             ActiveTab::ActivityLogs => {
-                render_logs_view(ui, &mut self.logs_state, &self.telemetry);
+                if let Some(new_mins) = render_logs_view(
+                    ui,
+                    &mut self.logs_state,
+                    &self.telemetry,
+                    &mut self.config.general.log_retention_minutes,
+                ) {
+                    self.telemetry.set_log_retention_minutes(new_mins);
+                    self.save_config();
+                }
             }
             ActiveTab::Settings => {
                 if let Some(act) = render_settings_view(

@@ -253,10 +253,20 @@ where
 }
 
 /// Builds a self-deleting Windows `.cmd` helper script that waits for the current ProtoDeck PID
-/// to exit, atomically swaps the new executable in place, and relaunches ProtoDeck automatically.
-pub fn build_windows_swap_script(pid: u32, staged_exe: &Path, target_exe: &Path) -> String {
+/// to exit, atomically swaps the new executable in place, updates the Windows Control Panel
+/// Uninstall `DisplayVersion` if installed via Setup, and relaunches ProtoDeck automatically.
+pub fn build_windows_swap_script(
+    pid: u32,
+    staged_exe: &Path,
+    target_exe: &Path,
+    new_version: &str,
+) -> String {
     let staged = staged_exe.to_string_lossy().replace('"', "");
     let target = target_exe.to_string_lossy().replace('"', "");
+    let clean_ver: String = new_version
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
     let lines = vec![
         "@echo off".to_string(),
         "setlocal".to_string(),
@@ -284,6 +294,10 @@ pub fn build_windows_swap_script(pid: u32, staged_exe: &Path, target_exe: &Path)
         "  )".to_string(),
         "  goto cleanup".to_string(),
         ")".to_string(),
+        format!(
+            "reg query \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ProtoDeck\" >nul 2>&1 && reg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ProtoDeck\" /v DisplayVersion /t REG_SZ /d \"{}\" /f >nul 2>&1",
+            clean_ver
+        ),
         "start \"\" \"%TARGET%\"".to_string(),
         ":cleanup".to_string(),
         "del \"%~f0\" >nul 2>&1".to_string(),
@@ -292,7 +306,7 @@ pub fn build_windows_swap_script(pid: u32, staged_exe: &Path, target_exe: &Path)
 }
 
 /// Launches the detached Windows swap-and-relaunch script for the staged binary.
-pub fn launch_windows_self_replace(staged_exe: &Path) -> Result<()> {
+pub fn launch_windows_self_replace(staged_exe: &Path, new_version: &str) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -303,7 +317,7 @@ pub fn launch_windows_self_replace(staged_exe: &Path) -> Result<()> {
         let pid = std::process::id();
         let script_path =
             std::env::temp_dir().join(format!("protodeck_updater_{}.cmd", pid));
-        let script = build_windows_swap_script(pid, staged_exe, &current_exe);
+        let script = build_windows_swap_script(pid, staged_exe, &current_exe, new_version);
         std::fs::write(&script_path, script.as_bytes())
             .context("Gagal membuat skrip updater sementara")?;
 
@@ -319,6 +333,7 @@ pub fn launch_windows_self_replace(staged_exe: &Path) -> Result<()> {
 
     #[cfg(not(windows))]
     {
+        let _ = new_version;
         Err(anyhow!(
             "Auto-replace binary hanya aktif di Windows. File terverifikasi tersimpan di: {}",
             staged_exe.display()

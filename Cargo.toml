@@ -1,9 +1,9 @@
 [package]
 name = "protodeck"
-version = "1.0.6"
+version = "1.0.7"
 edition = "2021"
 description = "ProtoDeck — Multi-Protocol File Server & Connection Manager (WebDAV, SFTP, FTP/FTPS)"
-authors = ["ProtoDeck Contributors"]
+authors = ["Elzerl Studio"]
 
 [dependencies]
 # GUI Framework (eframe + egui + egui_extras)

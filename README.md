@@ -26,16 +26,18 @@ For the complete technical specification (in Indonesian), see [PRD.md](PRD.md).
 
 ProtoDeck separates the `egui` UI thread from the `tokio` networking runtime using async channels (`mpsc` and `watch`), keeping the interface responsive during large transfers. Each server instance uses `tokio_util::sync::CancellationToken` for clean shutdown and immediate port release.
 
-## Prebuilt Windows Binary
+## Prebuilt Windows Binaries (`v1.0.7` — Publisher: Elzerl Studio)
 
-- **Windows x64 portable executable (`v1.0.6`):** [dist/protodeck.exe](dist/protodeck.exe)
-- **SHA-256 checksum:** [dist/SHA256SUMS.txt](dist/SHA256SUMS.txt)
+- **Windows Installer / Setup (recommended — registers in Control Panel):** [dist/ProtoDeck-Setup.exe](dist/ProtoDeck-Setup.exe)
+- **Windows x64 Portable executable:** [dist/protodeck.exe](dist/protodeck.exe)
+- **SHA-256 checksums:** [dist/SHA256SUMS.txt](dist/SHA256SUMS.txt)
 
-### What's New in v1.0.6
-- **Single-Instance Guard & Fixed Windows System Tray:** Prevents duplicate background instances and ghost tray icons. Left-click/double-click or **Show ProtoDeck** wakes & restores the window immediately via Win32 even while hidden, and **Exit ProtoDeck** cleanly shuts down servers, removes the tray icon, and exits.
-- **Explicit "Exit App" + Clean X-to-Tray Flow:** Closing the window (`X`) quietly hides ProtoDeck to the System Tray without dropping active servers, while the dedicated **Exit App** button (in the Sidebar & Lock Screen) stops all servers and fully exits.
-- **Upgraded Live Connection Monitor:** Added 4-column frosted glass KPI cards, a real-time 30-second Upload/Download area chart, Kick/Kick All controls for active streaming sessions, and a 5-minute Recent Connected Clients table (so fast WebDAV requests from Android Chrome / X-plore are immediately visible).
-- **Previous features included:** Centered Master Password lock screen (Argon2id), clean professional monochrome glass UI, GitHub Check/Auto-Update (`elzerl/protodeck`), Dufs-style WebDAV + `No-Auth`, native `netsh.exe` Windows 11 Firewall helper, and **Uji Sendiri** diagnostics.
+### What's New in v1.0.7
+- **Windows Setup Installer (`ProtoDeck-Setup.exe`) & Publisher Metadata:** Installs cleanly into `%LOCALAPPDATA%\Programs\ProtoDeck`, registers in **Windows Control Panel → Programs and Features** & **Windows 11 Installed Apps** under publisher **Elzerl Studio** with icon, Start Menu & Desktop shortcuts, clean Uninstaller, and seamless in-app Auto-Update version sync.
+- **Fixed Multi-Drive (`D:\` + `E:\`) & Optional Direct Root `/` Mounts:** Fixed VFS symlink/canonicalize checks on Windows drive roots, added bare drive normalization (`D:` -> `D:\`), added optional **"Mount langsung di root `/`" (without `/inbox` wrapper)** with full WebDAV/SFTP/FTP read-write support, auto-suggested unique drive paths (`/drive-d`, `/drive-e`), and duplicate mount guard.
+- **Minimalist Top Bar, Rectangular Version Tag & Update Toast:** Streamlined header height (`46px`), replaced rounded version pill with a crisp rectangular monospace tag (`v1.0.7`), and added a floating frosted notification toast when checking updates (*"ProtoDeck sudah versi terbaru"* or *"Versi baru tersedia"*).
+- **Automatic Log Cleanup Cycle:** Configurable periodic auto-pruning in **Activity Logs** (`Nonaktif`, `15 menit`, `30 menit`, `1 jam`, `6 jam`, `24 jam`, default `1 jam`).
+- **Previous features included:** Single-instance guard, responsive Win32 System Tray (`Show`/`Exit`/left-click), **Exit App** button + `X`-to-Tray, upgraded **Live Monitor** with 30s bandwidth chart & 5-min recent clients, centered Master Password lock screen, clean monochrome glass UI, Dufs-style WebDAV, and native `netsh.exe` Windows 11 Firewall helper.
 
 ## Quick Start
 
