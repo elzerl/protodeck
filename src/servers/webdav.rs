@@ -720,33 +720,25 @@ fn render_browser_ui(
 <title>ProtoDeck — {title}</title>
 <style>
   :root {{
-    --bg: #070d1f;
-    --glass: rgba(15, 24, 48, 0.58);
-    --glass-strong: rgba(12, 20, 42, 0.74);
-    --glass-inner: rgba(8, 13, 28, 0.56);
-    --border: rgba(255, 255, 255, 0.13);
-    --border-hi: rgba(125, 211, 252, 0.42);
-    --spec: inset 0 1px 0 rgba(255, 255, 255, 0.16);
-    --shadow: 0 16px 40px rgba(2, 6, 23, 0.48);
-    --txt: #f1f5f9;
-    --sub: #cbd5e1;
-    --muted: #94a3b8;
-    --cyan: #38bdf8;
-    --indigo: #818cf8;
-    --teal: #2dd4bf;
+    --bg: #0d1016;
+    --glass: rgba(24, 28, 37, 0.78);
+    --glass-inner: rgba(15, 18, 25, 0.76);
+    --border: rgba(255, 255, 255, 0.09);
+    --border-hi: rgba(255, 255, 255, 0.22);
+    --spec: inset 0 1px 0 rgba(255, 255, 255, 0.11);
+    --shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+    --txt: #eef2f7;
+    --sub: #c2cbd8;
+    --muted: #8692a4;
+    --accent: #60a5fa;
+    --accent-bg: #2563eb;
     --green: #34d399;
-    --red: #f87171;
+    --red: #ef4444;
   }}
   * {{ box-sizing: border-box; }}
   body {{
     font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-    background:
-      radial-gradient(640px circle at 12% 8%, rgba(14, 165, 233, 0.24), transparent 62%),
-      radial-gradient(580px circle at 88% 12%, rgba(99, 102, 241, 0.24), transparent 60%),
-      radial-gradient(540px circle at 72% 88%, rgba(20, 184, 166, 0.18), transparent 60%),
-      radial-gradient(480px circle at 10% 90%, rgba(168, 85, 247, 0.16), transparent 58%),
-      linear-gradient(145deg, #060b1a 0%, #0b142d 50%, #091024 100%);
-    background-attachment: fixed;
+    background: var(--bg);
     color: var(--txt);
     margin: 0;
     min-height: 100vh;
@@ -760,219 +752,187 @@ fn render_browser_ui(
     gap: 14px;
     flex-wrap: wrap;
     background: var(--glass);
-    backdrop-filter: blur(20px) saturate(165%);
-    -webkit-backdrop-filter: blur(20px) saturate(165%);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
     border: 1px solid var(--border);
     box-shadow: var(--shadow), var(--spec);
-    border-radius: 18px;
-    padding: 16px 20px;
-    margin-bottom: 14px;
+    border-radius: 14px;
+    padding: 15px 18px;
+    margin-bottom: 12px;
   }}
   .brand {{ display: flex; align-items: center; gap: 12px; }}
-  .brand svg {{
-    width: 38px;
-    height: 38px;
-    flex-shrink: 0;
-    filter: drop-shadow(0 4px 12px rgba(56, 189, 248, 0.35));
-  }}
-  .crumbs {{ font-size: 13px; color: var(--muted); margin-top: 4px; word-break: break-word; }}
-  .crumbs a {{ color: var(--cyan); text-decoration: none; font-weight: 500; }}
+  .brand svg {{ width: 34px; height: 34px; flex-shrink: 0; }}
+  .crumbs {{ font-size: 13px; color: var(--muted); margin-top: 3px; word-break: break-word; }}
+  .crumbs a {{ color: var(--accent); text-decoration: none; font-weight: 500; }}
   .crumbs a:hover {{ text-decoration: underline; }}
-  .crumbs .sep {{ margin: 0 5px; color: rgba(148, 163, 184, 0.55); }}
+  .crumbs .sep {{ margin: 0 5px; color: rgba(134, 146, 164, 0.5); }}
   .badge {{
-    background: rgba(56, 189, 248, 0.14);
-    border: 1px solid rgba(56, 189, 248, 0.45);
-    color: #bae6fd;
-    padding: 6px 14px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border-hi);
+    color: var(--sub);
+    padding: 5px 12px;
     border-radius: 99px;
     font-size: 12px;
     font-weight: 600;
     white-space: nowrap;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
   }}
   .tools {{
     display: flex;
-    gap: 10px;
+    gap: 8px;
     flex-wrap: wrap;
-    margin-bottom: 14px;
+    margin-bottom: 12px;
     align-items: center;
     background: var(--glass);
-    backdrop-filter: blur(18px) saturate(155%);
-    -webkit-backdrop-filter: blur(18px) saturate(155%);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
     border: 1px solid var(--border);
     box-shadow: var(--shadow), var(--spec);
-    border-radius: 14px;
-    padding: 10px 12px;
+    border-radius: 12px;
+    padding: 9px 12px;
   }}
   .tools input, .tools select {{
     background: var(--glass-inner);
     border: 1px solid var(--border);
     color: var(--txt);
-    padding: 9px 12px;
-    border-radius: 10px;
-    font-size: 13.5px;
+    padding: 8px 11px;
+    border-radius: 8px;
+    font-size: 13px;
     outline: none;
-    transition: border-color 0.18s ease, box-shadow 0.18s ease;
+    transition: border-color 0.16s ease;
   }}
-  .tools input:focus, .tools select:focus {{
-    border-color: var(--cyan);
-    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.18);
-  }}
+  .tools input:focus, .tools select:focus {{ border-color: var(--accent); }}
   .tools input {{ flex: 1; min-width: 180px; }}
   .upload-box {{
-    border: 1.5px dashed rgba(56, 189, 248, 0.52);
-    background: linear-gradient(135deg, rgba(14, 165, 233, 0.11), rgba(99, 102, 241, 0.11));
-    backdrop-filter: blur(18px) saturate(160%);
-    -webkit-backdrop-filter: blur(18px) saturate(160%);
+    border: 1px dashed rgba(255, 255, 255, 0.22);
+    background: var(--glass);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
     box-shadow: var(--shadow), var(--spec);
-    border-radius: 16px;
-    padding: 16px 18px;
-    margin-bottom: 14px;
-    transition: background 0.18s ease, border-color 0.18s ease, transform 0.18s ease;
+    border-radius: 14px;
+    padding: 15px 18px;
+    margin-bottom: 12px;
+    transition: background 0.16s ease, border-color 0.16s ease;
   }}
   .upload-box.drag {{
-    background: linear-gradient(135deg, rgba(14, 165, 233, 0.28), rgba(99, 102, 241, 0.25));
-    border-color: #7dd3fc;
-    transform: translateY(-1px);
+    background: rgba(37, 99, 235, 0.14);
+    border-color: var(--accent);
   }}
-  .drop-title {{ font-size: 13.5px; margin-bottom: 12px; color: var(--sub); }}
+  .drop-title {{ font-size: 13px; margin-bottom: 11px; color: var(--sub); }}
   .drop-controls {{ display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }}
   button, a.act {{
     font-family: inherit;
     cursor: pointer;
-    border-radius: 10px;
+    border-radius: 8px;
     font-size: 12.5px;
     font-weight: 600;
     text-decoration: none;
     display: inline-flex;
     align-items: center;
-    padding: 8px 14px;
+    padding: 7px 13px;
     border: 1px solid transparent;
-    transition: background 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
+    transition: background 0.15s ease, border-color 0.15s ease;
   }}
-  button:active, a.act:active {{ transform: scale(0.98); }}
   .btn-primary {{
-    background: linear-gradient(135deg, rgba(14, 165, 233, 0.85), rgba(99, 102, 241, 0.85));
-    border-color: rgba(186, 230, 253, 0.45);
-    color: #fff;
-    box-shadow: 0 6px 18px rgba(14, 165, 233, 0.28), var(--spec);
+    background: rgba(59, 130, 246, 0.24);
+    border-color: rgba(96, 165, 250, 0.55);
+    color: #dbeafe;
   }}
-  .btn-primary:hover {{
-    background: linear-gradient(135deg, rgba(56, 189, 248, 0.95), rgba(129, 140, 248, 0.95));
-  }}
+  .btn-primary:hover {{ background: rgba(59, 130, 246, 0.36); color: #fff; }}
   .btn-sec {{
-    background: rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.06);
     border-color: var(--border);
     color: var(--txt);
   }}
-  .btn-sec:hover {{
-    background: rgba(56, 189, 248, 0.16);
-    border-color: var(--border-hi);
-  }}
+  .btn-sec:hover {{ background: rgba(255, 255, 255, 0.12); border-color: var(--border-hi); }}
   .btn-del {{
-    background: rgba(239, 68, 68, 0.22);
-    border-color: rgba(248, 113, 113, 0.45);
+    background: rgba(239, 68, 68, 0.16);
+    border-color: rgba(239, 68, 68, 0.42);
     color: #fecaca;
   }}
-  .btn-del:hover {{ background: rgba(239, 68, 68, 0.36); color: #fff; }}
+  .btn-del:hover {{ background: rgba(239, 68, 68, 0.3); color: #fff; }}
   .notice {{
-    background: rgba(245, 158, 11, 0.12);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-    border: 1px solid rgba(251, 191, 36, 0.35);
-    border-left: 4px solid #fbbf24;
-    padding: 12px 16px;
-    border-radius: 12px;
-    margin-bottom: 14px;
-    font-size: 13.5px;
-    color: #fef3c7;
+    background: var(--glass);
+    border: 1px solid var(--border);
+    border-left: 3px solid #f59e0b;
+    padding: 11px 14px;
+    border-radius: 10px;
+    margin-bottom: 12px;
+    font-size: 13px;
+    color: var(--sub);
   }}
-  #queueList {{ margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }}
+  #queueList {{ margin-top: 11px; display: flex; flex-direction: column; gap: 7px; }}
   .q-item {{
     background: var(--glass-inner);
     border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 9px 12px;
+    border-radius: 8px;
+    padding: 8px 11px;
     font-size: 12.5px;
   }}
   .q-bar {{
     background: rgba(255, 255, 255, 0.08);
-    height: 7px;
+    height: 6px;
     border-radius: 99px;
     overflow: hidden;
     margin-top: 6px;
   }}
-  .q-fill {{
-    background: linear-gradient(90deg, var(--cyan), var(--teal));
-    height: 100%;
-    width: 0%;
-    transition: width 0.08s;
-  }}
+  .q-fill {{ background: var(--accent); height: 100%; width: 0%; transition: width 0.08s; }}
   .tbl-wrap {{
     overflow-x: auto;
     background: var(--glass);
-    backdrop-filter: blur(20px) saturate(165%);
-    -webkit-backdrop-filter: blur(20px) saturate(165%);
-    border-radius: 18px;
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border-radius: 14px;
     border: 1px solid var(--border);
     box-shadow: var(--shadow), var(--spec);
   }}
   table {{ width: 100%; border-collapse: collapse; min-width: 480px; }}
-  th, td {{ text-align: left; padding: 12px 15px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }}
+  th, td {{ text-align: left; padding: 11px 14px; border-bottom: 1px solid rgba(255, 255, 255, 0.06); }}
   th {{
-    background: rgba(8, 13, 28, 0.45);
+    background: rgba(15, 18, 25, 0.55);
     color: var(--muted);
     font-size: 11.5px;
     letter-spacing: 0.04em;
     text-transform: uppercase;
   }}
-  tbody tr {{ transition: background 0.14s ease; }}
-  tbody tr:hover {{ background: rgba(56, 189, 248, 0.08); }}
+  tbody tr {{ transition: background 0.12s ease; }}
+  tbody tr:hover {{ background: rgba(255, 255, 255, 0.04); }}
   tr:last-child td {{ border-bottom: none; }}
-  a.item-link {{ color: #e0f2fe; text-decoration: none; font-weight: 500; word-break: break-word; }}
-  a.item-link:hover {{ color: var(--cyan); text-decoration: underline; }}
+  a.item-link {{ color: var(--txt); text-decoration: none; font-weight: 500; word-break: break-word; }}
+  a.item-link:hover {{ color: var(--accent); text-decoration: underline; }}
   .mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; white-space: nowrap; color: var(--sub); }}
   .muted {{ color: var(--muted); font-size: 12px; white-space: nowrap; }}
   .acts {{ text-align: right; white-space: nowrap; }}
   .act {{
-    padding: 5px 10px;
-    margin-left: 5px;
-    background: rgba(255, 255, 255, 0.07);
+    padding: 4px 9px;
+    margin-left: 4px;
+    background: rgba(255, 255, 255, 0.06);
     border: 1px solid var(--border);
-    color: var(--txt);
+    color: var(--sub);
     font-size: 11.5px;
-    border-radius: 8px;
+    border-radius: 7px;
   }}
-  .act:hover {{
-    background: rgba(56, 189, 248, 0.18);
-    border-color: var(--border-hi);
-    color: #fff;
-  }}
+  .act:hover {{ background: rgba(255, 255, 255, 0.13); border-color: var(--border-hi); color: #fff; }}
   .act-del {{
     color: #fca5a5;
-    background: rgba(239, 68, 68, 0.12);
-    border-color: rgba(248, 113, 113, 0.35);
+    background: rgba(239, 68, 68, 0.1);
+    border-color: rgba(239, 68, 68, 0.28);
   }}
-  .act-del:hover {{
-    background: rgba(239, 68, 68, 0.34);
-    border-color: rgba(248, 113, 113, 0.65);
-    color: #fff;
-  }}
+  .act-del:hover {{ background: rgba(239, 68, 68, 0.28); border-color: rgba(239, 68, 68, 0.55); color: #fff; }}
   .foot {{
-    margin-top: 14px;
+    margin-top: 12px;
     color: var(--muted);
     font-size: 12px;
     display: flex;
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 8px;
-    padding: 0 6px;
+    padding: 0 4px;
   }}
-  .foot a {{ color: var(--cyan); text-decoration: none; }}
+  .foot a {{ color: var(--accent); text-decoration: none; }}
   @media (max-width: 640px) {{
     body {{ padding: 12px 10px 24px; }}
-    .hdr {{ padding: 14px; border-radius: 14px; }}
-    th, td {{ padding: 10px 10px; }}
+    .hdr {{ padding: 13px; border-radius: 12px; }}
+    th, td {{ padding: 9px 10px; }}
   }}
 </style>
 </head>

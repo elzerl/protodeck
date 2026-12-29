@@ -1,12 +1,13 @@
 use eframe::egui;
 use egui::RichText;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 use crate::config::models::{AppConfig, SecurityConfig, ServerProfile, UserAccount};
 use crate::config::ConfigStore;
-use crate::core::auth::{hash_password, SecurityGuard};
+use crate::core::auth::{hash_password, verify_password, SecurityGuard};
 use crate::core::manager::ProfileRunState;
 use crate::core::telemetry::{LogLevel, TelemetryHub};
 use crate::network::firewall::{
@@ -17,17 +18,23 @@ use crate::network::interfaces::{
     discover_interfaces, primary_lan_ip, NetworkInterfaceInfo,
 };
 use crate::network::selftest::{run_profile_self_test, SelfTestReport};
+use crate::network::updater::{
+    check_github_update, download_and_stage_update, launch_windows_self_replace,
+    UpdateCheckResult, CURRENT_VERSION,
+};
 use crate::ui::logs_view::{render_logs_view, LogsViewState};
 use crate::ui::monitor_view::render_monitor_view;
 use crate::ui::network_view::{render_network_view, NetworkAction, NetworkViewState};
 use crate::ui::profiles_view::{render_profiles_view, ProfileAction, ProfilesViewState};
 use crate::ui::security_view::{render_security_view, SecurityAction, SecurityViewState};
-use crate::ui::settings_view::{render_settings_view, SettingsAction};
+use crate::ui::settings_view::{
+    render_settings_view, SettingsAction, SettingsViewState, UpdaterUiState,
+};
 use crate::ui::sidebar::render_sidebar;
 use crate::ui::tray::{SystemTrayManager, TrayCommand};
 use crate::ui::{
-    apply_dark_theme, colors, glass_accent_button, paint_aurora_backdrop, paint_brand_emblem,
-    pill_badge, status_dot_glow, ActiveTab,
+    apply_dark_theme, colors, glass_accent_button, glass_card, glass_small_button,
+    paint_aurora_backdrop, paint_brand_emblem, pill_badge, status_dot_glow, ActiveTab,
 };
 
 /// Commands dispatched from UI thread to decoupled Tokio backend runtime via unbounded mpsc channel.
@@ -53,6 +60,8 @@ pub enum BackendCommand {
         display_ip: String,
         is_running: bool,
     },
+    CheckForUpdates,
+    InstallUpdate(UpdateCheckResult),
     Shutdown,
 }
 
@@ -65,6 +74,16 @@ pub enum UiEvent {
         is_error: bool,
         new_status: FirewallRuleStatus,
     },
+    UpdateCheckFinished(Result<UpdateCheckResult, String>),
+    UpdateDownloadProgress {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    UpdateReadyToSwap {
+        latest_version: String,
+        staged_path: PathBuf,
+    },
+    UpdateFailed(String),
 }
 
 pub struct ProtoDeckApp {
@@ -84,11 +103,24 @@ pub struct ProtoDeckApp {
     firewall_busy: bool,
     selftest_running: bool,
 
+    // Master password lock screen state
+    is_locked: bool,
+    lock_pw_input: String,
+    lock_show_pw: bool,
+    lock_error: Option<String>,
+    lock_failed_attempts: u32,
+    lock_cooldown_until: Option<Instant>,
+    lock_focus_requested: bool,
+
+    // GitHub updater state
+    updater_state: UpdaterUiState,
+
     profiles_state: ProfilesViewState,
     users_state: crate::ui::users_view::UsersViewState,
     network_state: NetworkViewState,
     security_state: SecurityViewState,
     logs_state: LogsViewState,
+    settings_state: SettingsViewState,
     startup_status_msg: Option<String>,
 
     tray: Option<SystemTrayManager>,
@@ -146,6 +178,15 @@ impl ProtoDeckApp {
             });
         }
 
+        let mut updater_state = UpdaterUiState::default();
+        if config.general.auto_check_updates {
+            updater_state.checking = true;
+            let _ = cmd_tx.send(BackendCommand::CheckForUpdates);
+        }
+
+        let is_locked = config.general.master_password_enabled
+            && config.general.master_password_hash.is_some();
+
         let tray = SystemTrayManager::try_new();
         let start_hidden_pending =
             (start_minimized || config.general.start_minimized) && tray.is_some();
@@ -165,11 +206,20 @@ impl ProtoDeckApp {
             firewall_statuses,
             firewall_busy: false,
             selftest_running: false,
+            is_locked,
+            lock_pw_input: String::new(),
+            lock_show_pw: false,
+            lock_error: None,
+            lock_failed_attempts: 0,
+            lock_cooldown_until: None,
+            lock_focus_requested: is_locked,
+            updater_state,
             profiles_state: ProfilesViewState::default(),
             users_state: crate::ui::users_view::UsersViewState::default(),
             network_state: NetworkViewState::default(),
             security_state: SecurityViewState::default(),
             logs_state: LogsViewState::default(),
+            settings_state: SettingsViewState::default(),
             startup_status_msg: None,
             tray,
             allow_close: false,
@@ -283,7 +333,211 @@ impl ProtoDeckApp {
         });
     }
 
-    fn drain_ui_events(&mut self, statuses: &HashMap<String, ProfileRunState>) {
+    fn trigger_check_updates(&mut self) {
+        if self.updater_state.checking || self.updater_state.downloading {
+            return;
+        }
+        self.updater_state.checking = true;
+        self.updater_state.is_error = false;
+        self.updater_state.status_message = Some("Mengecek versi terbaru di GitHub...".to_string());
+        let _ = self.cmd_tx.send(BackendCommand::CheckForUpdates);
+    }
+
+    fn trigger_install_update(&mut self, info: UpdateCheckResult) {
+        if self.updater_state.downloading {
+            return;
+        }
+        self.updater_state.downloading = true;
+        self.updater_state.downloaded_bytes = 0;
+        self.updater_state.total_bytes = None;
+        self.updater_state.is_error = false;
+        self.updater_state.status_message = Some(format!(
+            "Mengunduh ProtoDeck v{} dari GitHub...",
+            info.latest_version
+        ));
+        self.telemetry.log(
+            LogLevel::Info,
+            None,
+            None,
+            format!("Starting download for ProtoDeck v{}", info.latest_version),
+        );
+        let _ = self.cmd_tx.send(BackendCommand::InstallUpdate(info));
+    }
+
+    fn lock_app(&mut self) {
+        if self.config.general.master_password_enabled
+            && self.config.general.master_password_hash.is_some()
+        {
+            self.is_locked = true;
+            self.lock_pw_input.clear();
+            self.lock_error = None;
+            self.lock_focus_requested = true;
+        }
+    }
+
+    fn attempt_unlock(&mut self) {
+        if let Some(until) = self.lock_cooldown_until {
+            if Instant::now() < until {
+                let rem = (until - Instant::now()).as_secs().max(1);
+                self.lock_error = Some(format!("Terlalu banyak percobaan. Tunggu {} detik.", rem));
+                return;
+            }
+            self.lock_cooldown_until = None;
+        }
+
+        let valid = self
+            .config
+            .general
+            .master_password_hash
+            .as_deref()
+            .map(|h| verify_password(&self.lock_pw_input, h))
+            .unwrap_or(true);
+
+        if valid {
+            self.is_locked = false;
+            self.lock_pw_input.clear();
+            self.lock_error = None;
+            self.lock_failed_attempts = 0;
+            self.lock_cooldown_until = None;
+            self.telemetry.log(
+                LogLevel::Auth,
+                None,
+                None,
+                "ProtoDeck unlocked with Master Password",
+            );
+        } else {
+            self.lock_failed_attempts += 1;
+            self.lock_pw_input.clear();
+            self.lock_focus_requested = true;
+            if self.lock_failed_attempts >= 5 {
+                self.lock_cooldown_until = Some(Instant::now() + Duration::from_secs(5));
+                self.lock_failed_attempts = 0;
+                self.lock_error =
+                    Some("Password salah 5x. Silakan tunggu 5 detik sebelum mencoba lagi.".into());
+            } else {
+                self.lock_error = Some("Master Password salah. Silakan coba lagi.".into());
+            }
+            self.telemetry.log(
+                LogLevel::Warn,
+                None,
+                None,
+                "Failed Master Password unlock attempt",
+            );
+        }
+    }
+
+    fn render_lock_screen(
+        &mut self,
+        ctx: &egui::Context,
+        statuses: &HashMap<String, ProfileRunState>,
+    ) {
+        let running_count = statuses.values().filter(|s| s.is_running()).count();
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(egui::Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin::same(24)),
+            )
+            .show(ctx, |ui| {
+                let avail = ui.available_size();
+                let card_w = 370.0_f32.min((avail.x - 32.0).max(260.0));
+                let top_pad = ((avail.y - 290.0) * 0.42).max(20.0);
+                ui.add_space(top_pad);
+
+                ui.horizontal(|ui| {
+                    let side_pad = ((avail.x - card_w) * 0.5).max(0.0);
+                    ui.add_space(side_pad);
+                    ui.allocate_ui(egui::vec2(card_w, 0.0), |ui| {
+                        glass_card(ui, None, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(4.0);
+                                paint_brand_emblem(ui, 40.0);
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("ProtoDeck Terkunci")
+                                        .color(colors::TEXT_PRIMARY)
+                                        .strong()
+                                        .size(18.5),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Masukkan Master Password untuk membuka aplikasi",
+                                    )
+                                    .color(colors::TEXT_MUTED)
+                                    .size(12.0),
+                                );
+                            });
+
+                            ui.add_space(16.0);
+
+                            let edit = ui.add_sized(
+                                egui::vec2(ui.available_width(), 34.0),
+                                egui::TextEdit::singleline(&mut self.lock_pw_input)
+                                    .password(!self.lock_show_pw)
+                                    .hint_text("Master Password..."),
+                            );
+                            if self.lock_focus_requested {
+                                edit.request_focus();
+                                self.lock_focus_requested = false;
+                            }
+                            let pressed_enter =
+                                edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                            ui.add_space(6.0);
+                            ui.checkbox(&mut self.lock_show_pw, "Tampilkan password");
+
+                            if let Some(err) = &self.lock_error {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(err).color(colors::STATUS_ERR).size(12.0));
+                            }
+
+                            ui.add_space(10.0);
+                            let unlock_clicked = ui
+                                .add_sized(
+                                    egui::vec2(ui.available_width(), 36.0),
+                                    glass_accent_button("Buka Aplikasi", colors::ACCENT_CYAN),
+                                )
+                                .clicked();
+
+                            if unlock_clicked || pressed_enter {
+                                self.attempt_unlock();
+                            }
+
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                status_dot_glow(
+                                    ui,
+                                    if running_count > 0 {
+                                        colors::STATUS_ON
+                                    } else {
+                                        colors::STATUS_OFF
+                                    },
+                                    running_count > 0,
+                                );
+                                ui.label(
+                                    RichText::new(if running_count > 0 {
+                                        format!(
+                                            "{} server tetap berjalan di latar belakang",
+                                            running_count
+                                        )
+                                    } else {
+                                        format!("ProtoDeck v{}", CURRENT_VERSION)
+                                    })
+                                    .color(colors::TEXT_MUTED)
+                                    .size(11.5),
+                                );
+                            });
+                        });
+                    });
+                });
+            });
+    }
+
+    fn drain_ui_events(
+        &mut self,
+        ctx: &egui::Context,
+        statuses: &HashMap<String, ProfileRunState>,
+    ) {
         while let Ok(ev) = self.ui_event_rx.try_recv() {
             match ev {
                 UiEvent::SelfTestCompleted(report) => {
@@ -323,6 +577,86 @@ impl ProtoDeckApp {
                         self.trigger_self_test(&profile_id, statuses);
                     }
                 }
+                UiEvent::UpdateCheckFinished(result) => {
+                    self.updater_state.checking = false;
+                    match result {
+                        Ok(info) => {
+                            let available = info.update_available;
+                            let latest = info.latest_version.clone();
+                            let checked_at = info.checked_at.clone();
+                            self.updater_state.is_error = false;
+                            self.updater_state.last_result = Some(info.clone());
+                            if available {
+                                self.updater_state.status_message = Some(format!(
+                                    "Versi baru v{} tersedia di GitHub (dicek {}).",
+                                    latest, checked_at
+                                ));
+                                self.telemetry.log(
+                                    LogLevel::Info,
+                                    None,
+                                    None,
+                                    format!("GitHub update available: v{}", latest),
+                                );
+                                if self.config.general.auto_install_updates {
+                                    self.trigger_install_update(info);
+                                }
+                            } else {
+                                self.updater_state.status_message = Some(format!(
+                                    "ProtoDeck sudah versi terbaru v{} (dicek {}).",
+                                    CURRENT_VERSION, checked_at
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            self.updater_state.is_error = true;
+                            self.updater_state.status_message =
+                                Some(format!("Gagal cek update: {}", err));
+                        }
+                    }
+                }
+                UiEvent::UpdateDownloadProgress { downloaded, total } => {
+                    self.updater_state.downloaded_bytes = downloaded;
+                    self.updater_state.total_bytes = total;
+                }
+                UiEvent::UpdateReadyToSwap {
+                    latest_version,
+                    staged_path,
+                } => {
+                    self.updater_state.downloading = false;
+                    match launch_windows_self_replace(&staged_path) {
+                        Ok(()) => {
+                            self.updater_state.is_error = false;
+                            self.updater_state.status_message = Some(format!(
+                                "Update v{} terverifikasi. Memulai ulang ProtoDeck...",
+                                latest_version
+                            ));
+                            self.telemetry.log(
+                                LogLevel::Info,
+                                None,
+                                None,
+                                format!("Applying ProtoDeck v{} update and restarting", latest_version),
+                            );
+                            let _ = self.cmd_tx.send(BackendCommand::Shutdown);
+                            self.allow_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(err) => {
+                            self.updater_state.is_error = true;
+                            self.updater_state.status_message = Some(err.to_string());
+                        }
+                    }
+                }
+                UiEvent::UpdateFailed(err) => {
+                    self.updater_state.downloading = false;
+                    self.updater_state.is_error = true;
+                    self.updater_state.status_message = Some(format!("Update gagal: {}", err));
+                    self.telemetry.log(
+                        LogLevel::Error,
+                        None,
+                        None,
+                        format!("GitHub auto-update failed: {}", err),
+                    );
+                }
             }
         }
     }
@@ -336,6 +670,9 @@ impl ProtoDeckApp {
                 TrayCommand::ShowWindow => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    if self.is_locked {
+                        self.lock_focus_requested = true;
+                    }
                 }
                 TrayCommand::StartAll => {
                     let _ = self.cmd_tx.send(BackendCommand::StartAll {
@@ -385,7 +722,7 @@ impl eframe::App for ProtoDeckApp {
         }
 
         let statuses = self.status_rx.borrow().clone();
-        self.drain_ui_events(&statuses);
+        self.drain_ui_events(ctx, &statuses);
         self.handle_tray_events(ctx, &statuses);
 
         let telemetry_snap = self.telemetry.snapshot();
@@ -397,12 +734,18 @@ impl eframe::App for ProtoDeckApp {
         }
         ctx.request_repaint_after(Duration::from_millis(250));
 
-        // Paint atmospheric midnight aurora mesh behind all translucent glass panels
+        // Clean solid neutral canvas behind glass surfaces
         paint_aurora_backdrop(ctx);
 
-        // 1. TOP BAR (Frosted Glass Header)
+        // If Master Password lock is active, show only the minimal glass lock screen
+        if self.is_locked {
+            self.render_lock_screen(ctx, &statuses);
+            return;
+        }
+
+        // 1. TOP BAR (Clean Frosted Header)
         egui::TopBottomPanel::top("top_bar")
-            .exact_height(56.0)
+            .exact_height(54.0)
             .frame(
                 egui::Frame::new()
                     .fill(colors::GLASS_TOPBAR)
@@ -411,28 +754,76 @@ impl eframe::App for ProtoDeckApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    paint_brand_emblem(ui, 28.0);
+                    paint_brand_emblem(ui, 26.0);
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("ProtoDeck")
                             .color(colors::TEXT_PRIMARY)
                             .strong()
-                            .size(17.5),
+                            .size(17.0),
                     );
                     pill_badge(
                         ui,
-                        "v1.0.3",
-                        egui::Color32::from_rgb(14, 64, 110),
-                        colors::ACCENT_CYAN,
+                        &format!("v{}", CURRENT_VERSION),
+                        egui::Color32::from_rgb(30, 38, 52),
+                        colors::TEXT_SECONDARY,
                     );
-                    ui.add_space(10.0);
+
+                    // Subtle GitHub Update status / 1-click button
+                    let pending_update = self
+                        .updater_state
+                        .last_result
+                        .as_ref()
+                        .filter(|r| r.update_available)
+                        .cloned();
+                    if self.updater_state.downloading {
+                        let pct = self
+                            .updater_state
+                            .total_bytes
+                            .filter(|&t| t > 0)
+                            .map(|t| (self.updater_state.downloaded_bytes * 100 / t).min(100))
+                            .unwrap_or(0);
+                        pill_badge(
+                            ui,
+                            &format!("Mengunduh {}%", pct),
+                            egui::Color32::from_rgb(24, 52, 92),
+                            colors::ACCENT_CYAN,
+                        );
+                    } else if let Some(info) = pending_update {
+                        if ui
+                            .add(glass_small_button(
+                                &format!("Update v{}", info.latest_version),
+                                Some(colors::STATUS_ON),
+                            ))
+                            .clicked()
+                        {
+                            self.trigger_install_update(info);
+                        }
+                    } else if ui
+                        .add_enabled(
+                            !self.updater_state.checking,
+                            glass_small_button(
+                                if self.updater_state.checking {
+                                    "Cek Update..."
+                                } else {
+                                    "Cek Update"
+                                },
+                                None,
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.trigger_check_updates();
+                    }
+
+                    ui.add_space(6.0);
 
                     // Frosted IP selector pill
                     egui::Frame::new()
-                        .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 12))
+                        .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 10))
                         .stroke(egui::Stroke::new(1.0_f32, colors::BORDER))
-                        .corner_radius(egui::CornerRadius::same(10))
-                        .inner_margin(egui::Margin::symmetric(10, 4))
+                        .corner_radius(egui::CornerRadius::same(9))
+                        .inner_margin(egui::Margin::symmetric(10, 3))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -468,6 +859,12 @@ impl eframe::App for ProtoDeckApp {
                         });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.config.general.master_password_enabled
+                            && self.config.general.master_password_hash.is_some()
+                            && ui.add(glass_small_button("Kunci", None)).clicked()
+                        {
+                            self.lock_app();
+                        }
                         if ui
                             .add(glass_accent_button("Stop All", colors::STATUS_ERR))
                             .clicked()
@@ -795,7 +1192,9 @@ impl eframe::App for ProtoDeckApp {
             ActiveTab::Settings => {
                 if let Some(act) = render_settings_view(
                     ui,
+                    &mut self.settings_state,
                     &mut self.config.general,
+                    &self.updater_state,
                     &self.store.data_dir,
                     &self.store.config_path,
                     self.startup_status_msg.as_deref(),
@@ -820,6 +1219,115 @@ impl eframe::App for ProtoDeckApp {
                                         Some(format!("Gagal mengatur Startup Registry: {}", e));
                                 }
                             }
+                        }
+                        SettingsAction::EnableMasterPassword { new_password } => {
+                            match hash_password(&new_password) {
+                                Ok(hash) => {
+                                    self.config.general.master_password_hash = Some(hash);
+                                    self.config.general.master_password_enabled = true;
+                                    self.save_config();
+                                    self.settings_state.new_master_pw.clear();
+                                    self.settings_state.confirm_master_pw.clear();
+                                    self.settings_state.master_pw_msg = Some((
+                                        "Master Password aktif! Aplikasi akan terkunci saat dibuka ulang atau saat klik Kunci.".into(),
+                                        false,
+                                    ));
+                                    self.telemetry.log(
+                                        LogLevel::Auth,
+                                        None,
+                                        None,
+                                        "Master Password enabled",
+                                    );
+                                }
+                                Err(e) => {
+                                    self.settings_state.master_pw_msg =
+                                        Some((format!("Gagal menyimpan hash: {}", e), true));
+                                }
+                            }
+                        }
+                        SettingsAction::ChangeMasterPassword {
+                            current_password,
+                            new_password,
+                        } => {
+                            let ok_current = self
+                                .config
+                                .general
+                                .master_password_hash
+                                .as_deref()
+                                .map(|h| verify_password(&current_password, h))
+                                .unwrap_or(false);
+                            if !ok_current {
+                                self.settings_state.master_pw_msg =
+                                    Some(("Password saat ini salah.".into(), true));
+                            } else {
+                                match hash_password(&new_password) {
+                                    Ok(hash) => {
+                                        self.config.general.master_password_hash = Some(hash);
+                                        self.save_config();
+                                        self.settings_state.current_master_pw.clear();
+                                        self.settings_state.new_master_pw.clear();
+                                        self.settings_state.confirm_master_pw.clear();
+                                        self.settings_state.master_pw_msg = Some((
+                                            "Master Password berhasil diperbarui.".into(),
+                                            false,
+                                        ));
+                                        self.telemetry.log(
+                                            LogLevel::Auth,
+                                            None,
+                                            None,
+                                            "Master Password changed",
+                                        );
+                                    }
+                                    Err(e) => {
+                                        self.settings_state.master_pw_msg =
+                                            Some((format!("Gagal menyimpan hash: {}", e), true));
+                                    }
+                                }
+                            }
+                        }
+                        SettingsAction::DisableMasterPassword { current_password } => {
+                            let ok_current = self
+                                .config
+                                .general
+                                .master_password_hash
+                                .as_deref()
+                                .map(|h| verify_password(&current_password, h))
+                                .unwrap_or(false);
+                            if !ok_current {
+                                self.settings_state.master_pw_msg =
+                                    Some(("Password saat ini salah.".into(), true));
+                            } else {
+                                self.config.general.master_password_enabled = false;
+                                self.config.general.master_password_hash = None;
+                                self.save_config();
+                                self.settings_state.current_master_pw.clear();
+                                self.settings_state.new_master_pw.clear();
+                                self.settings_state.confirm_master_pw.clear();
+                                self.settings_state.master_pw_msg = Some((
+                                    "Master Password telah dinonaktifkan.".into(),
+                                    false,
+                                ));
+                                self.telemetry.log(
+                                    LogLevel::Auth,
+                                    None,
+                                    None,
+                                    "Master Password disabled",
+                                );
+                            }
+                        }
+                        SettingsAction::LockNow => {
+                            self.lock_app();
+                        }
+                        SettingsAction::CheckForUpdates => {
+                            self.trigger_check_updates();
+                        }
+                        SettingsAction::InstallUpdateNow => {
+                            if let Some(info) = self.updater_state.last_result.clone() {
+                                self.trigger_install_update(info);
+                            }
+                        }
+                        SettingsAction::OpenGithubRepo(url) => {
+                            let _ = open_url_in_browser(&url);
                         }
                     }
                 }
@@ -852,5 +1360,43 @@ pub fn spawn_self_test_command(
         )
         .await;
         let _ = tx.send(UiEvent::SelfTestCompleted(report));
+    });
+}
+
+pub fn spawn_check_updates_command(tx: mpsc::UnboundedSender<UiEvent>) {
+    tokio::spawn(async move {
+        let res = check_github_update().await.map_err(|e| e.to_string());
+        let _ = tx.send(UiEvent::UpdateCheckFinished(res));
+    });
+}
+
+pub fn spawn_install_update_command(
+    tx: mpsc::UnboundedSender<UiEvent>,
+    info: UpdateCheckResult,
+) {
+    tokio::spawn(async move {
+        let tx_prog = tx.clone();
+        let latest = info.latest_version.clone();
+        let mut last_sent = Instant::now() - Duration::from_secs(1);
+        match download_and_stage_update(&info, move |downloaded, total| {
+            if last_sent.elapsed() >= Duration::from_millis(120)
+                || total.map(|t| downloaded >= t).unwrap_or(false)
+            {
+                last_sent = Instant::now();
+                let _ = tx_prog.send(UiEvent::UpdateDownloadProgress { downloaded, total });
+            }
+        })
+        .await
+        {
+            Ok(staged_path) => {
+                let _ = tx.send(UiEvent::UpdateReadyToSwap {
+                    latest_version: latest,
+                    staged_path,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(UiEvent::UpdateFailed(err.to_string()));
+            }
+        }
     });
 }

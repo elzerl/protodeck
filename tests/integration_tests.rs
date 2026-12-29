@@ -726,3 +726,68 @@ async fn test_dufs_style_webdav_no_auth_json_and_crud() {
 
     manager.stop_all().await;
 }
+
+#[test]
+fn test_github_updater_parsers_and_swap_script() {
+    use protodeck::network::updater::{
+        build_windows_swap_script, is_newer_version, parse_cargo_toml_version,
+        parse_sha256sums_for_exe,
+    };
+
+    let sample_toml = r#"
+[package]
+name = "protodeck"
+version = "1.0.5"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1.44" }
+"#;
+    assert_eq!(parse_cargo_toml_version(sample_toml).as_deref(), Some("1.0.5"));
+
+    assert!(is_newer_version("1.0.4", "1.0.5"));
+    assert!(is_newer_version("1.0.9", "v1.1.0"));
+    assert!(!is_newer_version("1.0.4", "1.0.4"));
+    assert!(!is_newer_version("1.2.0", "1.1.9"));
+
+    let sums = "ea08722626bb5670b5763ae3b54ef775f24a53c8a16dec0a26d7d59ad30399f1  protodeck.exe\n";
+    assert_eq!(
+        parse_sha256sums_for_exe(sums).as_deref(),
+        Some("ea08722626bb5670b5763ae3b54ef775f24a53c8a16dec0a26d7d59ad30399f1")
+    );
+
+    let script = build_windows_swap_script(
+        4242,
+        std::path::Path::new(r"C:\Tools\protodeck.exe.new"),
+        std::path::Path::new(r"C:\Tools\protodeck.exe"),
+    );
+    assert!(script.contains("\r\n"));
+    assert!(script.contains("PID=4242"));
+    assert!(script.contains(r#"move /Y "%STAGED%" "%TARGET%""#));
+    assert!(script.contains(r#"start "" "%TARGET%""#));
+    assert!(script.contains(r#"del "%~f0""#));
+}
+
+#[test]
+fn test_master_password_config_and_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigStore::in_dir(dir.path().to_path_buf()).unwrap();
+    let mut cfg = store.load_or_init().unwrap();
+    assert!(!cfg.general.master_password_enabled);
+    assert!(cfg.general.auto_check_updates);
+    assert!(!cfg.general.auto_install_updates);
+
+    let hash = hash_password("kantor-rahasia-2026").unwrap();
+    cfg.general.master_password_enabled = true;
+    cfg.general.master_password_hash = Some(hash);
+    cfg.general.auto_install_updates = true;
+    store.save(&cfg).unwrap();
+
+    let reloaded = store.load_or_init().unwrap();
+    assert!(reloaded.general.master_password_enabled);
+    assert!(reloaded.general.auto_install_updates);
+    let stored_hash = reloaded.general.master_password_hash.as_deref().unwrap();
+    assert!(verify_password("kantor-rahasia-2026", stored_hash));
+    assert!(!verify_password("salah-password", stored_hash));
+}
+

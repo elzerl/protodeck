@@ -113,6 +113,10 @@ pub struct GeneralConfig {
     pub minimize_to_tray: bool,
     pub auto_start_windows: bool,
     pub preferred_display_ip: Option<String>,
+    pub master_password_enabled: bool,
+    pub master_password_hash: Option<String>,
+    pub auto_check_updates: bool,
+    pub auto_install_updates: bool,
 }
 
 impl Default for GeneralConfig {
@@ -122,6 +126,10 @@ impl Default for GeneralConfig {
             minimize_to_tray: true,
             auto_start_windows: false,
             preferred_display_ip: None,
+            master_password_enabled: false,
+            master_password_hash: None,
+            auto_check_updates: true,
+            auto_install_updates: false,
         }
     }
 }

@@ -39,13 +39,13 @@ pub fn render_sidebar(
             ActiveTab::UsersAndFolders,
             "Users & Folders",
             None,
-            colors::ACCENT_INDIGO,
+            colors::ACCENT_CYAN,
         ),
         (
             ActiveTab::FirewallAndNet,
             "Firewall & Net",
             None,
-            colors::ACCENT_TEAL,
+            colors::ACCENT_CYAN,
         ),
         (
             ActiveTab::SecurityIp,
@@ -57,80 +57,67 @@ pub fn render_sidebar(
             ActiveTab::ActivityLogs,
             "Activity Logs",
             None,
-            colors::STATUS_AUTH,
+            colors::ACCENT_CYAN,
         ),
-        (ActiveTab::Settings, "Settings", None, colors::TEXT_SECONDARY),
+        (ActiveTab::Settings, "Settings", None, colors::ACCENT_CYAN),
     ];
 
-    for (tab, label, count_badge, accent) in nav_items {
+    for (tab, label, count_badge, badge_accent) in nav_items {
         let selected = *active_tab == tab;
         let width = ui.available_width();
-        let height = 34.0_f32;
+        let height = 33.0_f32;
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
 
         let hovered = response.hovered();
         let bg = if selected {
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36)
+            Color32::from_rgba_unmultiplied(255, 255, 255, 18)
         } else if hovered {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+            Color32::from_rgba_unmultiplied(255, 255, 255, 10)
         } else {
             Color32::TRANSPARENT
         };
         let stroke = if selected {
-            Stroke::new(
-                1.0_f32,
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 115),
-            )
+            Stroke::new(1.0_f32, colors::BORDER_STRONG)
         } else if hovered {
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24))
+            Stroke::new(1.0_f32, colors::BORDER)
         } else {
             Stroke::NONE
         };
 
         let painter = ui.painter();
-        painter.rect(rect, CornerRadius::same(10), bg, stroke, egui::StrokeKind::Inside);
+        painter.rect(
+            rect,
+            CornerRadius::same(9),
+            bg,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
 
-        // Glowing vertical indicator pill on the left when selected
+        // Minimalist steel-blue active rail bar
         if selected {
             let pill = Rect::from_min_max(
                 Pos2::new(rect.left() + 3.0, rect.top() + 7.0),
-                Pos2::new(rect.left() + 6.0, rect.bottom() - 7.0),
+                Pos2::new(rect.left() + 5.5, rect.bottom() - 7.0),
             );
-            painter.rect_filled(pill, CornerRadius::same(2), accent);
+            painter.rect_filled(pill, CornerRadius::same(2), colors::ACCENT_CYAN);
         }
 
-        // Small geometric dot accent
-        let dot_color = if selected {
-            accent
-        } else if hovered {
-            colors::TEXT_SECONDARY
-        } else {
-            Color32::from_rgba_unmultiplied(148, 163, 184, 110)
-        };
-        painter.circle_filled(
-            Pos2::new(rect.left() + 17.0, rect.center().y),
-            if selected { 3.2_f32 } else { 2.3_f32 },
-            dot_color,
-        );
-
-        // Tab label
         let text_color = if selected {
-            Color32::WHITE
+            colors::TEXT_PRIMARY
         } else if hovered {
             colors::TEXT_PRIMARY
         } else {
             colors::TEXT_SECONDARY
         };
         painter.text(
-            Pos2::new(rect.left() + 28.0, rect.center().y),
+            Pos2::new(rect.left() + 14.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             label,
             egui::FontId::proportional(13.0),
             text_color,
         );
 
-        // Optional right-aligned glass count pill
         if let Some(cnt) = count_badge {
             let badge_txt = cnt.to_string();
             let badge_w = (badge_txt.len() as f32 * 7.5 + 14.0).max(24.0);
@@ -141,10 +128,20 @@ pub fn render_sidebar(
             painter.rect(
                 badge_rect,
                 CornerRadius::same(9),
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 42),
+                Color32::from_rgba_unmultiplied(
+                    badge_accent.r(),
+                    badge_accent.g(),
+                    badge_accent.b(),
+                    28,
+                ),
                 Stroke::new(
                     1.0_f32,
-                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 105),
+                    Color32::from_rgba_unmultiplied(
+                        badge_accent.r(),
+                        badge_accent.g(),
+                        badge_accent.b(),
+                        80,
+                    ),
                 ),
                 egui::StrokeKind::Inside,
             );
@@ -153,7 +150,7 @@ pub fn render_sidebar(
                 egui::Align2::CENTER_CENTER,
                 badge_txt,
                 egui::FontId::proportional(11.0),
-                accent,
+                badge_accent,
             );
         }
 
@@ -196,40 +193,23 @@ pub fn render_sidebar(
                 .get(&profile.id)
                 .cloned()
                 .unwrap_or(ProfileRunState::Stopped);
-            let (dot_color, glowing, state_tag) = match &state {
+            let (dot_color, active, state_tag) = match &state {
                 ProfileRunState::Running => (colors::STATUS_ON, true, "LIVE"),
                 ProfileRunState::Starting => (colors::STATUS_WARN, true, "INIT"),
                 ProfileRunState::Error(_) => (colors::STATUS_ERR, true, "ERR"),
                 ProfileRunState::Stopped => (colors::STATUS_OFF, false, "OFF"),
             };
             egui::Frame::new()
-                .fill(if glowing {
-                    Color32::from_rgba_unmultiplied(dot_color.r(), dot_color.g(), dot_color.b(), 20)
-                } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 8)
-                })
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if glowing {
-                        Color32::from_rgba_unmultiplied(
-                            dot_color.r(),
-                            dot_color.g(),
-                            dot_color.b(),
-                            70,
-                        )
-                    } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 16)
-                    },
-                ))
-                .corner_radius(CornerRadius::same(9))
+                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 9))
+                .stroke(Stroke::new(1.0_f32, colors::BORDER))
+                .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(9, 6))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        status_dot_glow(ui, dot_color, glowing);
+                        status_dot_glow(ui, dot_color, active);
                         ui.label(
                             RichText::new(format!("{} :{}", profile.protocol.label(), profile.port))
                                 .color(colors::TEXT_PRIMARY)
-                                .strong()
                                 .size(12.0),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -242,11 +222,7 @@ pub fn render_sidebar(
                         });
                     });
                     if let ProfileRunState::Error(err) = &state {
-                        ui.label(
-                            RichText::new(err)
-                                .color(colors::STATUS_ERR)
-                                .size(10.5),
-                        );
+                        ui.label(RichText::new(err).color(colors::STATUS_ERR).size(10.5));
                     }
                 });
             ui.add_space(4.0);
