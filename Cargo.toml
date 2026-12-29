@@ -1,6 +1,6 @@
 [package]
 name = "protodeck"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "ProtoDeck — Multi-Protocol File Server & Connection Manager (WebDAV, SFTP, FTP/FTPS)"
 authors = ["ProtoDeck Contributors"]

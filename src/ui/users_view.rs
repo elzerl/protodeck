@@ -1,8 +1,11 @@
-use egui::{CornerRadius, RichText, Stroke};
+use egui::{Color32, RichText};
 use uuid::Uuid;
 
 use crate::config::models::{MountPermission, UserAccount, VirtualMount};
-use crate::ui::colors;
+use crate::ui::{
+    colors, glass_accent_button, glass_card, glass_small_button, glass_subpanel, pill_badge,
+    section_header, status_dot_glow,
+};
 
 pub enum UserAction {
     SaveUser {
@@ -68,10 +71,14 @@ pub fn render_users_view(
     let mut action: Option<UserAction> = None;
 
     ui.horizontal(|ui| {
-        ui.heading(RichText::new("USERS & VIRTUAL FOLDERS (ACL)").color(colors::TEXT_PRIMARY));
+        section_header(
+            ui,
+            "Users & Virtual Folders (ACL)",
+            Some("Petakan folder lokal ke jalur virtual (chroot/jail) dengan izin Read-Only, Upload-Only, atau Read-Write"),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .button(RichText::new("+ User Baru").color(colors::ACCENT_CYAN).strong())
+                .add(glass_accent_button("+ User Baru", colors::ACCENT_CYAN))
                 .clicked()
             {
                 state.editor = Some(UserEditorModal::new_user());
@@ -79,74 +86,107 @@ pub fn render_users_view(
         });
     });
 
-    ui.label(
-        RichText::new("Petakan folder lokal ke jalur virtual (chroot/jail) dengan kontrol izin Read-Only, Upload-Only, atau Read-Write.")
-            .color(colors::TEXT_MUTED)
-            .size(12.0),
-    );
-    ui.add_space(8.0);
+    ui.add_space(12.0);
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         for user in users {
-            egui::Frame::new()
-                .fill(colors::BG_CARD)
-                .stroke(Stroke::new(1.0_f32, colors::BORDER))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::same(12))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let status_dot = if user.enabled { "●" } else { "○" };
-                        let dot_color = if user.enabled {
+            let accent = if user.enabled {
+                Some(colors::ACCENT_INDIGO)
+            } else {
+                None
+            };
+            glass_card(ui, accent, |ui| {
+                ui.horizontal(|ui| {
+                    let dot_color = if user.enabled {
+                        colors::STATUS_ON
+                    } else {
+                        colors::STATUS_OFF
+                    };
+                    status_dot_glow(ui, dot_color, user.enabled);
+                    ui.label(
+                        RichText::new(&user.username)
+                            .color(colors::TEXT_PRIMARY)
+                            .strong()
+                            .size(16.0),
+                    );
+                    pill_badge(
+                        ui,
+                        if user.enabled { "AKTIF" } else { "NONAKTIF" },
+                        if user.enabled {
+                            Color32::from_rgb(16, 84, 58)
+                        } else {
+                            Color32::from_rgb(40, 52, 74)
+                        },
+                        if user.enabled {
                             colors::STATUS_ON
                         } else {
-                            colors::STATUS_OFF
-                        };
-                        ui.label(RichText::new(status_dot).color(dot_color));
-                        ui.label(RichText::new(&user.username).strong().size(15.0));
-                        ui.label(
-                            RichText::new(format!(
-                                "(ID: {} | SSH Keys: {})",
-                                user.id,
-                                user.ssh_public_keys.len()
-                            ))
-                            .color(colors::TEXT_MUTED)
-                            .size(12.0),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if users.len() > 1 && ui.small_button("Hapus").clicked() {
-                                action = Some(UserAction::DeleteUser(user.id.clone()));
-                            }
-                            if ui.small_button("Edit").clicked() {
-                                state.editor = Some(UserEditorModal::edit_user(user));
-                            }
-                        });
+                            colors::TEXT_MUTED
+                        },
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "ID: {}  |  SSH Keys: {}",
+                            user.id,
+                            user.ssh_public_keys.len()
+                        ))
+                        .color(colors::TEXT_MUTED)
+                        .size(12.0),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if users.len() > 1
+                            && ui
+                                .add(glass_small_button("Hapus", Some(colors::STATUS_ERR)))
+                                .clicked()
+                        {
+                            action = Some(UserAction::DeleteUser(user.id.clone()));
+                        }
+                        if ui.add(glass_small_button("Edit", None)).clicked() {
+                            state.editor = Some(UserEditorModal::edit_user(user));
+                        }
                     });
+                });
 
-                    ui.add_space(4.0);
-                    if user.mounts.is_empty() {
-                        ui.label(
-                            RichText::new("Belum ada folder virtual terpasang.")
-                                .color(colors::STATUS_WARN)
-                                .size(12.0),
-                        );
-                    } else {
-                        for m in &user.mounts {
-                            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                if user.mounts.is_empty() {
+                    ui.label(
+                        RichText::new("Belum ada folder virtual terpasang.")
+                            .color(colors::STATUS_WARN)
+                            .size(12.0),
+                    );
+                } else {
+                    glass_subpanel(ui, |ui| {
+                        for (idx, m) in user.mounts.iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(4.0);
+                            }
+                            ui.horizontal_wrapped(|ui| {
                                 ui.monospace(
-                                    RichText::new(&m.virtual_path).color(colors::ACCENT_CYAN),
+                                    RichText::new(&m.virtual_path)
+                                        .color(colors::ACCENT_CYAN)
+                                        .strong(),
                                 );
-                                ui.label("→");
-                                ui.monospace(&m.host_path);
-                                ui.label(
-                                    RichText::new(format!("[{}]", m.permission.label()))
-                                        .color(colors::TEXT_MUTED)
-                                        .size(11.5),
+                                ui.label(RichText::new("->").color(colors::TEXT_MUTED));
+                                ui.monospace(
+                                    RichText::new(&m.host_path).color(colors::TEXT_SECONDARY),
                                 );
+                                let (pbg, pfg) = match m.permission {
+                                    MountPermission::ReadWrite => {
+                                        (Color32::from_rgb(16, 84, 58), colors::STATUS_ON)
+                                    }
+                                    MountPermission::UploadOnly => {
+                                        (Color32::from_rgb(120, 62, 14), colors::STATUS_WARN)
+                                    }
+                                    MountPermission::ReadOnly => {
+                                        (Color32::from_rgb(14, 64, 110), colors::ACCENT_CYAN)
+                                    }
+                                };
+                                pill_badge(ui, m.permission.label(), pbg, pfg);
                             });
                         }
-                    }
-                });
-            ui.add_space(8.0);
+                    });
+                }
+            });
+            ui.add_space(10.0);
         }
     });
 
@@ -161,11 +201,11 @@ pub fn render_users_view(
         egui::Window::new(title)
             .collapsible(false)
             .resizable(true)
-            .default_width(540.0)
+            .default_width(560.0)
             .show(ctx, |ui| {
                 egui::Grid::new("user_editor_grid")
                     .num_columns(2)
-                    .spacing([10.0, 6.0])
+                    .spacing([12.0, 8.0])
                     .show(ui, |ui| {
                         ui.label("Username:");
                         ui.text_edit_singleline(&mut editor.draft.username);
@@ -199,7 +239,7 @@ pub fn render_users_view(
                 for (idx, mount) in editor.draft.mounts.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         ui.monospace(&mount.virtual_path);
-                        ui.label("→");
+                        ui.label("->");
                         ui.monospace(&mount.host_path);
                         egui::ComboBox::from_id_salt(format!("perm_mount_{}", idx))
                             .selected_text(mount.permission.label())
@@ -220,7 +260,7 @@ pub fn render_users_view(
                                     MountPermission::ReadWrite.label(),
                                 );
                             });
-                        if ui.small_button("×").clicked() {
+                        if ui.add(glass_small_button("×", Some(colors::STATUS_ERR))).clicked() {
                             remove_mount_idx = Some(idx);
                         }
                     });
@@ -230,7 +270,7 @@ pub fn render_users_view(
                 }
 
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut editor.new_mount_vpath)
                             .desired_width(100.0)
@@ -266,7 +306,10 @@ pub fn render_users_view(
                                 MountPermission::ReadWrite.label(),
                             );
                         });
-                    if ui.button("+ Mount").clicked() {
+                    if ui
+                        .add(glass_accent_button("+ Mount", colors::ACCENT_CYAN))
+                        .clicked()
+                    {
                         let vp = editor.new_mount_vpath.trim();
                         let hp = editor.new_mount_host.trim();
                         if !vp.is_empty() && !hp.is_empty() {
@@ -296,7 +339,7 @@ pub fn render_users_view(
                     };
                     ui.horizontal(|ui| {
                         ui.monospace(preview);
-                        if ui.small_button("×").clicked() {
+                        if ui.add(glass_small_button("×", Some(colors::STATUS_ERR))).clicked() {
                             remove_key_idx = Some(idx);
                         }
                     });
@@ -304,10 +347,10 @@ pub fn render_users_view(
                 if let Some(i) = remove_key_idx {
                     editor.draft.ssh_public_keys.remove(i);
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut editor.new_ssh_key_input)
-                            .desired_width(340.0)
+                            .desired_width(320.0)
                             .hint_text("ssh-ed25519 AAAA..."),
                     );
                     if ui.button("+ Key").clicked() {
@@ -336,9 +379,12 @@ pub fn render_users_view(
                     ui.label(RichText::new(err).color(colors::STATUS_ERR));
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Simpan User").clicked() {
+                    if ui
+                        .add(glass_accent_button("Simpan User", colors::STATUS_ON))
+                        .clicked()
+                    {
                         if editor.draft.username.trim().is_empty() {
                             editor.error_msg = Some("Username wajib diisi.".into());
                         } else if editor.is_new && editor.new_password.is_empty() {

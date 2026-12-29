@@ -11,7 +11,10 @@ use crate::core::telemetry::TelemetryHub;
 use crate::network::firewall::FirewallRuleStatus;
 use crate::network::interfaces::NetworkInterfaceInfo;
 use crate::network::selftest::{CheckLevel, SelfTestReport};
-use crate::ui::{colors, pill_badge};
+use crate::ui::{
+    colors, glass_accent_button, glass_card, glass_small_button, glass_subpanel, metric_glass_chip,
+    pill_badge, section_header, status_dot_glow,
+};
 
 pub enum ProfileAction {
     Start(String),
@@ -90,10 +93,14 @@ pub fn render_profiles_view(
     let mut action: Option<ProfileAction> = None;
 
     ui.horizontal(|ui| {
-        ui.heading(RichText::new("DASHBOARD PROFIL KONEKSI").color(colors::TEXT_PRIMARY));
+        section_header(
+            ui,
+            "Dashboard Profil Koneksi",
+            Some("Jalankan WebDAV gaya Dufs, SFTP, atau FTP lintas gateway secara simultan"),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .button(RichText::new("+ Profil Baru").color(colors::ACCENT_CYAN).strong())
+                .add(glass_accent_button("+ Profil Baru", colors::ACCENT_CYAN))
                 .clicked()
             {
                 let default_users: Vec<String> = users.iter().take(1).map(|u| u.id.clone()).collect();
@@ -102,20 +109,80 @@ pub fn render_profiles_view(
         });
     });
 
+    ui.add_space(10.0);
+
+    // Compact glass KPI summary strip
+    let running_count = statuses.values().filter(|s| s.is_running()).count();
+    let total_clients: usize = profiles
+        .iter()
+        .map(|p| telemetry.active_count_for_profile(&p.id))
+        .sum();
+    let fw_ok = firewall_statuses.values().any(|s| s.is_ok());
+    ui.horizontal_wrapped(|ui| {
+        metric_glass_chip(
+            ui,
+            "SERVER AKTIF",
+            &format!("{} / {}", running_count, profiles.len()),
+            if running_count > 0 {
+                colors::STATUS_ON
+            } else {
+                colors::TEXT_SECONDARY
+            },
+        );
+        metric_glass_chip(
+            ui,
+            "KLIEN TERHUBUNG",
+            &format!("{} aktif", total_clients),
+            colors::ACCENT_CYAN,
+        );
+        metric_glass_chip(ui, "ALAMAT LAN", display_ip, colors::ACCENT_INDIGO);
+        metric_glass_chip(
+            ui,
+            "WINDOWS FIREWALL",
+            if fw_ok {
+                "Terbuka (Any IP)"
+            } else if cfg!(windows) {
+                "Perlu Cek"
+            } else {
+                "Dev Mode"
+            },
+            if fw_ok {
+                colors::STATUS_ON
+            } else if cfg!(windows) {
+                colors::STATUS_WARN
+            } else {
+                colors::TEXT_MUTED
+            },
+        );
+    });
+
     if let Some((msg, ts)) = &state.copied_toast {
-        if ts.elapsed().as_secs() < 3 {
-            ui.label(RichText::new(msg).color(colors::STATUS_ON).size(12.5));
+        if ts.elapsed().as_secs() < 4 {
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 32))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(52, 211, 153, 110),
+                ))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(msg).color(colors::STATUS_ON).size(12.5));
+                });
         }
     }
 
-    ui.add_space(6.0);
+    ui.add_space(10.0);
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         if profiles.is_empty() {
-            ui.label(
-                RichText::new("Belum ada profil server. Klik '+ Profil Baru' untuk memulai.")
-                    .color(colors::TEXT_MUTED),
-            );
+            glass_card(ui, None, |ui| {
+                ui.label(
+                    RichText::new("Belum ada profil server. Klik '+ Profil Baru' untuk memulai.")
+                        .color(colors::TEXT_MUTED),
+                );
+            });
         }
 
         for profile in profiles {
@@ -127,247 +194,267 @@ pub fn render_profiles_view(
             let active_clients = telemetry.active_count_for_profile(&profile.id);
             let url = profile.connect_url(display_ip);
 
-            egui::Frame::new()
-                .fill(colors::BG_CARD)
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if is_running {
-                        colors::STATUS_ON
-                    } else {
-                        colors::BORDER
-                    },
-                ))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::same(14))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let (badge_txt, badge_bg) = match &run_state {
-                            ProfileRunState::Running => ("ON", Color32::from_rgb(22, 101, 52)),
-                            ProfileRunState::Starting => {
-                                ("STARTING", Color32::from_rgb(146, 64, 14))
-                            }
-                            ProfileRunState::Error(_) => ("ERR", Color32::from_rgb(153, 27, 27)),
-                            ProfileRunState::Stopped => ("OFF", Color32::from_rgb(51, 65, 85)),
-                        };
-                        pill_badge(ui, badge_txt, badge_bg, Color32::WHITE);
-                        pill_badge(
-                            ui,
-                            profile.protocol.label(),
-                            Color32::from_rgb(12, 74, 110),
-                            colors::ACCENT_CYAN,
-                        );
-                        ui.label(
-                            RichText::new(&profile.name)
-                                .strong()
-                                .size(15.5)
-                                .color(colors::TEXT_PRIMARY),
-                        );
+            let card_accent = match &run_state {
+                ProfileRunState::Running => Some(colors::STATUS_ON),
+                ProfileRunState::Starting => Some(colors::STATUS_WARN),
+                ProfileRunState::Error(_) => Some(colors::STATUS_ERR),
+                ProfileRunState::Stopped => None,
+            };
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if is_running {
-                                if ui
-                                    .button(
-                                        RichText::new("Stop")
-                                            .color(colors::STATUS_ERR)
-                                            .strong(),
-                                    )
-                                    .clicked()
-                                {
-                                    action = Some(ProfileAction::Stop(profile.id.clone()));
-                                }
-                            } else if ui
-                                .button(
-                                    RichText::new("Start")
-                                        .color(colors::STATUS_ON)
-                                        .strong(),
-                                )
+            glass_card(ui, card_accent, |ui| {
+                ui.horizontal(|ui| {
+                    let (badge_txt, badge_bg, badge_fg, dot_col) = match &run_state {
+                        ProfileRunState::Running => (
+                            "LIVE",
+                            Color32::from_rgb(16, 84, 58),
+                            colors::STATUS_ON,
+                            colors::STATUS_ON,
+                        ),
+                        ProfileRunState::Starting => (
+                            "STARTING",
+                            Color32::from_rgb(120, 62, 14),
+                            colors::STATUS_WARN,
+                            colors::STATUS_WARN,
+                        ),
+                        ProfileRunState::Error(_) => (
+                            "ERR",
+                            Color32::from_rgb(127, 29, 29),
+                            colors::STATUS_ERR,
+                            colors::STATUS_ERR,
+                        ),
+                        ProfileRunState::Stopped => (
+                            "OFF",
+                            Color32::from_rgb(40, 52, 74),
+                            colors::TEXT_MUTED,
+                            colors::STATUS_OFF,
+                        ),
+                    };
+                    status_dot_glow(ui, dot_col, is_running);
+                    pill_badge(ui, badge_txt, badge_bg, badge_fg);
+                    pill_badge(
+                        ui,
+                        profile.protocol.label(),
+                        Color32::from_rgb(14, 64, 110),
+                        colors::ACCENT_CYAN,
+                    );
+                    ui.label(
+                        RichText::new(&profile.name)
+                            .strong()
+                            .size(16.0)
+                            .color(colors::TEXT_PRIMARY),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if is_running {
+                            if ui
+                                .add(glass_accent_button("Stop", colors::STATUS_ERR))
                                 .clicked()
                             {
-                                action = Some(ProfileAction::Start(profile.id.clone()));
+                                action = Some(ProfileAction::Stop(profile.id.clone()));
                             }
+                        } else if ui
+                            .add(glass_accent_button("Start", colors::STATUS_ON))
+                            .clicked()
+                        {
+                            action = Some(ProfileAction::Start(profile.id.clone()));
+                        }
 
-                            ui.label(
-                                RichText::new(format!("Port: {}", profile.port))
-                                    .color(colors::TEXT_MUTED)
-                                    .monospace(),
-                            );
-                        });
+                        pill_badge(
+                            ui,
+                            &format!("TCP :{}", profile.port),
+                            Color32::from_rgb(24, 34, 60),
+                            colors::TEXT_SECONDARY,
+                        );
                     });
+                });
 
-                    ui.add_space(6.0);
+                ui.add_space(10.0);
 
-                    // Quick-Connect URL row
+                // Frosted Quick-Connect URL bar & action row
+                glass_subpanel(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(&url)
                                 .color(colors::ACCENT_CYAN)
                                 .monospace()
+                                .strong()
                                 .size(13.5),
                         );
-                        if ui.small_button("Copy").clicked() {
+                        ui.add_space(4.0);
+                        if ui.add(glass_small_button("Copy", None)).clicked() {
                             ctx.copy_text(url.clone());
                             state.copied_toast = Some((
                                 format!("Disalin ke clipboard: {}", url),
                                 std::time::Instant::now(),
                             ));
                         }
-                        if ui.small_button("QR").clicked() {
+                        if ui.add(glass_small_button("QR", None)).clicked() {
                             state.qr_modal_profile_id = Some(profile.id.clone());
                         }
                         if ui
                             .add_enabled(
                                 !selftest_running,
-                                egui::Button::new(
-                                    RichText::new(if selftest_running {
+                                glass_small_button(
+                                    if selftest_running {
                                         "Menguji..."
                                     } else {
                                         "Uji Sendiri"
-                                    })
-                                    .color(colors::ACCENT_CYAN),
-                                )
-                                .small(),
+                                    },
+                                    Some(colors::ACCENT_CYAN),
+                                ),
                             )
                             .clicked()
                         {
                             action = Some(ProfileAction::RunSelfTest(profile.id.clone()));
                         }
-                        if is_running && profile.protocol == ProtocolKind::WebDav
-                            && ui.small_button("Buka di Browser").clicked()
+                        if is_running
+                            && profile.protocol == ProtocolKind::WebDav
+                            && ui
+                                .add(glass_small_button("Buka di Browser", Some(colors::ACCENT_TEAL)))
+                                .clicked()
                         {
                             let local_url = profile.connect_url("127.0.0.1");
                             action = Some(ProfileAction::OpenInBrowser(local_url));
                         }
-                        if ui.small_button("X-plore Guide").clicked() {
+                        if ui.add(glass_small_button("X-plore Guide", None)).clicked() {
                             state.guide_modal_profile_id = Some(profile.id.clone());
                         }
-                        if ui.small_button("Edit").clicked() {
+                        if ui.add(glass_small_button("Edit", None)).clicked() {
                             state.editor = Some(ProfileEditorModal::edit_profile(profile));
                         }
-                        if !is_running && ui.small_button("Hapus").clicked() {
+                        if !is_running
+                            && ui
+                                .add(glass_small_button("Hapus", Some(colors::STATUS_ERR)))
+                                .clicked()
+                        {
                             action = Some(ProfileAction::DeleteProfile(profile.id.clone()));
                         }
                     });
-
-                    ui.add_space(4.0);
-
-                    // Profile metadata line
-                    let detail_line = match profile.protocol {
-                        ProtocolKind::WebDav => format!(
-                            "Auth: {} | Browser UI: {} | Bind: {} | Active: {} klien",
-                            profile.webdav_auth_mode.short_label(),
-                            if profile.enable_browser_ui { "ON" } else { "OFF" },
-                            profile.bind_ip,
-                            active_clients
-                        ),
-                        ProtocolKind::Sftp => format!(
-                            "Auth: {}{} | Bind: {} | Active: {} klien",
-                            if profile.sftp_allow_password { "Pass" } else { "" },
-                            if profile.sftp_allow_pubkey {
-                                if profile.sftp_allow_password {
-                                    "+Key"
-                                } else {
-                                    "Key"
-                                }
-                            } else {
-                                ""
-                            },
-                            profile.bind_ip,
-                            active_clients
-                        ),
-                        ProtocolKind::Ftp => format!(
-                            "Passive: {}-{} | Timeout: {}s | FTPS: {} | Bind: {}",
-                            profile.ftp_passive_start,
-                            profile.ftp_passive_end,
-                            profile.ftp_idle_timeout_secs,
-                            if profile.ftp_enable_ftps { "ON" } else { "OFF" },
-                            profile.bind_ip
-                        ),
-                    };
-
-                    let mount_summary = summarize_profile_mounts(profile, users);
-                    ui.label(
-                        RichText::new(format!("{} | {}", detail_line, mount_summary))
-                            .color(colors::TEXT_MUTED)
-                            .size(12.0),
-                    );
-
-                    // Inline Windows 11 Firewall warning right on the running profile card
-                    if cfg!(windows) && is_running {
-                        let fw_status = firewall_statuses
-                            .get(&profile.id)
-                            .cloned()
-                            .unwrap_or(FirewallRuleStatus::Missing);
-                        if !fw_status.is_ok() {
-                            ui.add_space(6.0);
-                            egui::Frame::new()
-                                .fill(Color32::from_rgb(69, 26, 3))
-                                .stroke(Stroke::new(1.0_f32, colors::STATUS_WARN))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(egui::Margin::symmetric(10, 6))
-                                .show(ui, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Windows Firewall belum terbuka ({}) — HP mungkin tidak mendapat respon.",
-                                                fw_status.label()
-                                            ))
-                                            .color(Color32::from_rgb(253, 224, 71))
-                                            .size(12.0),
-                                        );
-                                        if ui
-                                            .add_enabled(
-                                                !firewall_busy,
-                                                egui::Button::new(
-                                                    RichText::new(if firewall_busy {
-                                                        "Membuka..."
-                                                    } else {
-                                                        "Buka Firewall Windows"
-                                                    })
-                                                    .color(colors::STATUS_ON)
-                                                    .strong(),
-                                                )
-                                                .small(),
-                                            )
-                                            .clicked()
-                                        {
-                                            action = Some(ProfileAction::ApplyFirewall(
-                                                profile.id.clone(),
-                                            ));
-                                        }
-                                        if ui.small_button("Copy Perintah Admin").clicked() {
-                                            let exe = std::env::current_exe().ok();
-                                            let cmds =
-                                                crate::network::firewall::build_manual_admin_commands(
-                                                    profile,
-                                                    exe.as_deref(),
-                                                );
-                                            ctx.copy_text(cmds);
-                                            state.copied_toast = Some((
-                                                "Perintah netsh disalin! Paste di CMD (Run as Administrator).".to_string(),
-                                                std::time::Instant::now(),
-                                            ));
-                                        }
-                                    });
-                                });
-                        }
-                    }
-
-                    if let ProfileRunState::Error(err) = &run_state {
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(format!("Error: {}", err))
-                                    .color(colors::STATUS_ERR)
-                                    .size(12.0),
-                            );
-                            if err.contains("Suggested free port") && ui.small_button("Ganti Port").clicked() {
-                                state.editor = Some(ProfileEditorModal::edit_profile(profile));
-                            }
-                        });
-                    }
                 });
 
-            ui.add_space(8.0);
+                ui.add_space(8.0);
+
+                // Profile metadata line
+                let detail_line = match profile.protocol {
+                    ProtocolKind::WebDav => format!(
+                        "Auth: {}  |  Browser UI: {}  |  Bind: {}  |  Active: {} klien",
+                        profile.webdav_auth_mode.short_label(),
+                        if profile.enable_browser_ui { "ON" } else { "OFF" },
+                        profile.bind_ip,
+                        active_clients
+                    ),
+                    ProtocolKind::Sftp => format!(
+                        "Auth: {}{}  |  Bind: {}  |  Active: {} klien",
+                        if profile.sftp_allow_password { "Pass" } else { "" },
+                        if profile.sftp_allow_pubkey {
+                            if profile.sftp_allow_password {
+                                "+Key"
+                            } else {
+                                "Key"
+                            }
+                        } else {
+                            ""
+                        },
+                        profile.bind_ip,
+                        active_clients
+                    ),
+                    ProtocolKind::Ftp => format!(
+                        "Passive: {}-{}  |  Timeout: {}s  |  FTPS: {}  |  Bind: {}",
+                        profile.ftp_passive_start,
+                        profile.ftp_passive_end,
+                        profile.ftp_idle_timeout_secs,
+                        if profile.ftp_enable_ftps { "ON" } else { "OFF" },
+                        profile.bind_ip
+                    ),
+                };
+
+                let mount_summary = summarize_profile_mounts(profile, users);
+                ui.label(
+                    RichText::new(format!("{}  |  {}", detail_line, mount_summary))
+                        .color(colors::TEXT_MUTED)
+                        .size(12.0),
+                );
+
+                // Inline frosted Windows 11 Firewall warning on running profile card
+                if cfg!(windows) && is_running {
+                    let fw_status = firewall_statuses
+                        .get(&profile.id)
+                        .cloned()
+                        .unwrap_or(FirewallRuleStatus::Missing);
+                    if !fw_status.is_ok() {
+                        ui.add_space(8.0);
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(120, 53, 15, 115))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(251, 191, 36, 130),
+                            ))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Windows Firewall belum terbuka ({}) — HP beda gateway mungkin tidak mendapat respon.",
+                                            fw_status.label()
+                                        ))
+                                        .color(Color32::from_rgb(253, 224, 71))
+                                        .size(12.0),
+                                    );
+                                    if ui
+                                        .add_enabled(
+                                            !firewall_busy,
+                                            glass_small_button(
+                                                if firewall_busy {
+                                                    "Membuka..."
+                                                } else {
+                                                    "Buka Firewall Windows"
+                                                },
+                                                Some(colors::STATUS_ON),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(ProfileAction::ApplyFirewall(
+                                            profile.id.clone(),
+                                        ));
+                                    }
+                                    if ui.add(glass_small_button("Copy Perintah Admin", None)).clicked() {
+                                        let exe = std::env::current_exe().ok();
+                                        let cmds =
+                                            crate::network::firewall::build_manual_admin_commands(
+                                                profile,
+                                                exe.as_deref(),
+                                            );
+                                        ctx.copy_text(cmds);
+                                        state.copied_toast = Some((
+                                            "Perintah netsh disalin! Paste di CMD (Run as Administrator).".to_string(),
+                                            std::time::Instant::now(),
+                                        ));
+                                    }
+                                });
+                            });
+                    }
+                }
+
+                if let ProfileRunState::Error(err) = &run_state {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("Error: {}", err))
+                                .color(colors::STATUS_ERR)
+                                .size(12.0),
+                        );
+                        if err.contains("Suggested free port")
+                            && ui.add(glass_small_button("Ganti Port", Some(colors::ACCENT_CYAN))).clicked()
+                        {
+                            state.editor = Some(ProfileEditorModal::edit_profile(profile));
+                        }
+                    });
+                }
+            });
+
+            ui.add_space(10.0);
         }
     });
 
@@ -665,61 +752,57 @@ pub fn render_profiles_view(
                             .color(colors::TEXT_MUTED),
                     );
                     ui.add_space(6.0);
-                    egui::Frame::new()
-                        .fill(colors::BG_BASE)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::same(12))
-                        .show(ui, |ui| {
-                            match profile.protocol {
-                                ProtocolKind::WebDav => {
-                                    ui.monospace(format!("Server Type : WebDAV"));
-                                    ui.monospace(format!("Server URL  : {}", profile.connect_url(display_ip)));
-                                    ui.monospace(format!("Host        : {}", host));
-                                    ui.monospace(format!("Port        : {}", profile.port));
-                                    ui.monospace(format!(
-                                        "Path        : {}",
-                                        if profile.normalized_webdav_prefix().is_empty() {
-                                            "/".to_string()
-                                        } else {
-                                            profile.normalized_webdav_prefix()
-                                        }
-                                    ));
-                                    ui.monospace(format!(
-                                        "Auth Type   : {}",
-                                        profile.webdav_auth_mode.label()
-                                    ));
-                                    if matches!(
-                                        profile.webdav_auth_mode,
-                                        WebDavAuthMode::NoAuth | WebDavAuthMode::PrefixNoAuth
-                                    ) {
-                                        ui.monospace("Login       : Tanpa password (kosongkan di X-plore)");
+                    glass_subpanel(ui, |ui| {
+                        match profile.protocol {
+                            ProtocolKind::WebDav => {
+                                ui.monospace("Server Type : WebDAV");
+                                ui.monospace(format!("Server URL  : {}", profile.connect_url(display_ip)));
+                                ui.monospace(format!("Host        : {}", host));
+                                ui.monospace(format!("Port        : {}", profile.port));
+                                ui.monospace(format!(
+                                    "Path        : {}",
+                                    if profile.normalized_webdav_prefix().is_empty() {
+                                        "/".to_string()
                                     } else {
-                                        ui.monospace(format!("Username    : {}", first_user));
+                                        profile.normalized_webdav_prefix()
                                     }
-                                }
-                                ProtocolKind::Sftp => {
-                                    ui.monospace("Server Type : SSH File Transfer (SFTP)");
-                                    ui.monospace(format!("Server      : {}", host));
-                                    ui.monospace(format!("Port        : {}", profile.port));
-                                    ui.monospace("Path        : /");
-                                    ui.monospace(format!("Username    : {}", first_user));
-                                }
-                                ProtocolKind::Ftp => {
-                                    ui.monospace(format!(
-                                        "Server Type : {}",
-                                        if profile.ftp_enable_ftps { "FTPS (Explicit TLS)" } else { "FTP" }
-                                    ));
-                                    ui.monospace(format!("Server      : {}", host));
-                                    ui.monospace(format!("Port        : {}", profile.port));
-                                    ui.monospace("Mode        : Passive (PASV)");
-                                    ui.monospace(format!(
-                                        "Passive Pts : {}-{}",
-                                        profile.ftp_passive_start, profile.ftp_passive_end
-                                    ));
+                                ));
+                                ui.monospace(format!(
+                                    "Auth Type   : {}",
+                                    profile.webdav_auth_mode.label()
+                                ));
+                                if matches!(
+                                    profile.webdav_auth_mode,
+                                    WebDavAuthMode::NoAuth | WebDavAuthMode::PrefixNoAuth
+                                ) {
+                                    ui.monospace("Login       : Tanpa password (kosongkan di X-plore)");
+                                } else {
                                     ui.monospace(format!("Username    : {}", first_user));
                                 }
                             }
-                        });
+                            ProtocolKind::Sftp => {
+                                ui.monospace("Server Type : SSH File Transfer (SFTP)");
+                                ui.monospace(format!("Server      : {}", host));
+                                ui.monospace(format!("Port        : {}", profile.port));
+                                ui.monospace("Path        : /");
+                                ui.monospace(format!("Username    : {}", first_user));
+                            }
+                            ProtocolKind::Ftp => {
+                                ui.monospace(format!(
+                                    "Server Type : {}",
+                                    if profile.ftp_enable_ftps { "FTPS (Explicit TLS)" } else { "FTP" }
+                                ));
+                                ui.monospace(format!("Server      : {}", host));
+                                ui.monospace(format!("Port        : {}", profile.port));
+                                ui.monospace("Mode        : Passive (PASV)");
+                                ui.monospace(format!(
+                                    "Passive Pts : {}-{}",
+                                    profile.ftp_passive_start, profile.ftp_passive_end
+                                ));
+                                ui.monospace(format!("Username    : {}", first_user));
+                            }
+                        }
+                    });
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new("Tips Cross-Gateway: Pastikan tombol Firewall di tab 'Firewall & Net' sudah diaktifkan (remoteip=any).")
@@ -742,7 +825,7 @@ pub fn render_profiles_view(
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(560.0)
+            .default_width(580.0)
             .show(ctx, |ui| {
                 if selftest_running {
                     ui.horizontal(|ui| {
@@ -751,27 +834,27 @@ pub fn render_profiles_view(
                     });
                 } else if let Some(report) = &state.selftest_report {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&report.profile_name).strong().size(14.5));
+                        ui.label(RichText::new(&report.profile_name).strong().size(15.0));
                         pill_badge(
                             ui,
                             &format!("{} PASS", report.pass_count()),
-                            Color32::from_rgb(22, 101, 52),
-                            Color32::WHITE,
+                            Color32::from_rgb(16, 84, 58),
+                            colors::STATUS_ON,
                         );
                         if report.warn_count() > 0 {
                             pill_badge(
                                 ui,
                                 &format!("{} WARN", report.warn_count()),
-                                Color32::from_rgb(146, 64, 14),
-                                Color32::WHITE,
+                                Color32::from_rgb(120, 62, 14),
+                                colors::STATUS_WARN,
                             );
                         }
                         if report.fail_count() > 0 {
                             pill_badge(
                                 ui,
                                 &format!("{} FAIL", report.fail_count()),
-                                Color32::from_rgb(153, 27, 27),
-                                Color32::WHITE,
+                                Color32::from_rgb(127, 29, 29),
+                                colors::STATUS_ERR,
                             );
                         }
                         ui.label(
@@ -789,53 +872,54 @@ pub fn render_profiles_view(
                     ui.separator();
 
                     egui::ScrollArea::vertical()
-                        .max_height(340.0)
+                        .max_height(350.0)
                         .show(ui, |ui| {
                             for chk in &report.checks {
                                 let (bg, fg) = match chk.level {
                                     CheckLevel::Pass => {
-                                        (Color32::from_rgb(22, 101, 52), Color32::WHITE)
+                                        (Color32::from_rgb(16, 84, 58), colors::STATUS_ON)
                                     }
                                     CheckLevel::Warn => {
-                                        (Color32::from_rgb(146, 64, 14), Color32::WHITE)
+                                        (Color32::from_rgb(120, 62, 14), colors::STATUS_WARN)
                                     }
                                     CheckLevel::Fail => {
-                                        (Color32::from_rgb(153, 27, 27), Color32::WHITE)
+                                        (Color32::from_rgb(127, 29, 29), colors::STATUS_ERR)
                                     }
                                 };
-                                egui::Frame::new()
-                                    .fill(colors::BG_BASE)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(egui::Margin::same(8))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            pill_badge(ui, chk.level.label(), bg, fg);
-                                            ui.label(RichText::new(&chk.title).strong());
-                                        });
-                                        ui.label(
-                                            RichText::new(&chk.detail)
-                                                .color(colors::TEXT_PRIMARY)
-                                                .size(12.0),
-                                        );
-                                        if let Some(hint) = &chk.fix_hint {
-                                            ui.label(
-                                                RichText::new(format!("Saran: {}", hint))
-                                                    .color(colors::STATUS_WARN)
-                                                    .size(11.5),
-                                            );
-                                        }
+                                glass_subpanel(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        pill_badge(ui, chk.level.label(), bg, fg);
+                                        ui.label(RichText::new(&chk.title).strong());
                                     });
-                                ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(&chk.detail)
+                                            .color(colors::TEXT_PRIMARY)
+                                            .size(12.0),
+                                    );
+                                    if let Some(hint) = &chk.fix_hint {
+                                        ui.label(
+                                            RichText::new(format!("Saran: {}", hint))
+                                                .color(colors::STATUS_WARN)
+                                                .size(11.5),
+                                        );
+                                    }
+                                });
+                                ui.add_space(5.0);
                             }
                         });
 
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Uji Ulang").clicked() {
+                        if ui
+                            .add(glass_accent_button("Uji Ulang", colors::ACCENT_CYAN))
+                            .clicked()
+                        {
                             action = Some(ProfileAction::RunSelfTest(report.profile_id.clone()));
                         }
                         if report.protocol == ProtocolKind::WebDav
-                            && ui.button("Buka di Browser PC").clicked()
+                            && ui
+                                .add(glass_accent_button("Buka di Browser PC", colors::ACCENT_TEAL))
+                                .clicked()
                         {
                             if let Some(p) = profiles.iter().find(|p| p.id == report.profile_id) {
                                 action = Some(ProfileAction::OpenInBrowser(
@@ -847,14 +931,13 @@ pub fn render_profiles_view(
                             if ui
                                 .add_enabled(
                                     !firewall_busy,
-                                    egui::Button::new(
-                                        RichText::new(if firewall_busy {
+                                    glass_accent_button(
+                                        if firewall_busy {
                                             "Memproses UAC..."
                                         } else {
                                             "Buka Firewall Windows"
-                                        })
-                                        .color(colors::STATUS_ON)
-                                        .strong(),
+                                        },
+                                        colors::STATUS_ON,
                                     ),
                                 )
                                 .clicked()

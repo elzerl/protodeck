@@ -28,7 +28,7 @@ fn main() -> Result<()> {
         None,
         None,
         format!(
-            "ProtoDeck v1.0 initialized (data dir: {})",
+            "ProtoDeck v1.0.3 initialized (data dir: {})",
             store.data_dir.display()
         ),
     );
@@ -89,9 +89,9 @@ fn main() -> Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ProtoDeck v1.0.2 — Multi-Protocol File Server")
-            .with_inner_size([1040.0, 660.0])
-            .with_min_inner_size([820.0, 520.0])
+            .with_title("ProtoDeck v1.0.3 — Multi-Protocol File Server")
+            .with_inner_size([1100.0, 690.0])
+            .with_min_inner_size([860.0, 540.0])
             .with_icon(std::sync::Arc::new(protodeck::ui::icon::window_icon_data())),
         centered: true,
         persist_window: false,

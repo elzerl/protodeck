@@ -1,7 +1,9 @@
-use egui::{CornerRadius, RichText};
+use egui::RichText;
 
 use crate::core::telemetry::{LogEntry, LogLevel, TelemetryHub};
-use crate::ui::colors;
+use crate::ui::{
+    colors, glass_accent_button, glass_card, glass_subpanel, section_header,
+};
 
 pub struct LogsViewState {
     pub search_query: String,
@@ -33,12 +35,22 @@ pub fn render_logs_view(
     telemetry: &TelemetryHub,
 ) {
     ui.horizontal(|ui| {
-        ui.heading(RichText::new("TRANSFER HISTORY & ACTIVITY LOGS").color(colors::TEXT_PRIMARY));
+        section_header(
+            ui,
+            "Transfer History & Activity Logs",
+            Some("Audit koneksi, autentikasi, transfer file, dan ekspor catatan ke CSV/LOG"),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Clear").clicked() {
+            if ui
+                .add(glass_accent_button("Clear", colors::STATUS_ERR))
+                .clicked()
+            {
                 telemetry.clear_logs();
             }
-            if ui.button("Export .LOG").clicked() {
+            if ui
+                .add(glass_accent_button("Export .LOG", colors::ACCENT_INDIGO))
+                .clicked()
+            {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_file_name("protodeck_activity.log")
                     .add_filter("Log File", &["log", "txt"])
@@ -55,7 +67,10 @@ pub fn render_logs_view(
                     }
                 }
             }
-            if ui.button("Export .CSV").clicked() {
+            if ui
+                .add(glass_accent_button("Export .CSV", colors::ACCENT_CYAN))
+                .clicked()
+            {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_file_name("protodeck_activity.csv")
                     .add_filter("CSV File", &["csv"])
@@ -75,37 +90,44 @@ pub fn render_logs_view(
         });
     });
 
-    ui.horizontal(|ui| {
-        ui.label("Cari:");
-        ui.add(
-            egui::TextEdit::singleline(&mut state.search_query)
-                .desired_width(220.0)
-                .hint_text("IP, username, file..."),
-        );
-        ui.checkbox(&mut state.show_info, "Info");
-        ui.checkbox(&mut state.show_auth, "Auth");
-        ui.checkbox(&mut state.show_transfer, "Transfer");
-        ui.checkbox(&mut state.show_warn, "Warn");
-        ui.checkbox(&mut state.show_error, "Error");
-    });
+    ui.add_space(10.0);
 
-    if let Some(status) = &state.export_status {
-        ui.label(RichText::new(status).color(colors::STATUS_ON).size(12.0));
-    }
+    glass_card(ui, None, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Cari:").color(colors::TEXT_MUTED));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.search_query)
+                    .desired_width(240.0)
+                    .hint_text("IP, username, file..."),
+            );
+            ui.checkbox(&mut state.show_info, "Info");
+            ui.checkbox(&mut state.show_auth, "Auth");
+            ui.checkbox(&mut state.show_transfer, "Transfer");
+            ui.checkbox(&mut state.show_warn, "Warn");
+            ui.checkbox(&mut state.show_error, "Error");
+        });
 
-    ui.add_space(4.0);
+        if let Some(status) = &state.export_status {
+            ui.add_space(4.0);
+            ui.label(RichText::new(status).color(colors::STATUS_ON).size(12.0));
+        }
 
-    let logs: Vec<LogEntry> = telemetry.get_logs();
-    let query_lower = state.search_query.to_ascii_lowercase();
+        ui.add_space(8.0);
 
-    egui::Frame::new()
-        .fill(egui::Color32::from_rgb(11, 17, 32))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, |ui| {
+        let logs: Vec<LogEntry> = telemetry.get_logs();
+        let query_lower = state.search_query.to_ascii_lowercase();
+
+        glass_subpanel(ui, |ui| {
             egui::ScrollArea::vertical()
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
+                    if logs.is_empty() {
+                        ui.label(
+                            RichText::new("Belum ada aktivitas tercatat.")
+                                .color(colors::TEXT_MUTED)
+                                .size(12.0),
+                        );
+                    }
                     for entry in logs.iter() {
                         let visible = match entry.level {
                             LogLevel::Info => state.show_info,
@@ -172,4 +194,5 @@ pub fn render_logs_view(
                     }
                 });
         });
+    });
 }

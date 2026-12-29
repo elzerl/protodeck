@@ -28,13 +28,13 @@ ProtoDeck separates the `egui` UI thread from the `tokio` networking runtime usi
 
 ## Prebuilt Windows Binary
 
-- **Windows x64 portable executable (`v1.0.2`):** [dist/protodeck.exe](dist/protodeck.exe)
+- **Windows x64 portable executable (`v1.0.3`):** [dist/protodeck.exe](dist/protodeck.exe)
 - **SHA-256 checksum:** [dist/SHA256SUMS.txt](dist/SHA256SUMS.txt)
 
-### What's New in v1.0.2
-- **Dufs-Style WebDAV & Web File Manager:** Added **`No-Auth` mode (like `dufs -A`)**, interactive breadcrumbs, live search & sort, streaming `PUT` multi-file upload queue with progress (`%`, `MB/s`) & cancel, inline **`+ Folder Baru`** (`MKCOL`), **`Ubah Nama`** (`MOVE`), **`Hapus`** (`DELETE`), **`Unduh`**, and `?json` directory listing. (`StrictBasic` remains untouched for Android X-plore compatibility.)
-- **Native Windows 11 Firewall Fix (`netsh.exe`, zero PowerShell):** Replaced PowerShell `-EncodedCommand` (often blocked by office Defender ASR/GPO) with a native temp `.cmd` script invoking `%SystemRoot%\System32\netsh.exe` via COM-initialized `ShellExecuteExW`, removing `Block`/`LocalSubnet` rules and enabling `remoteip=any profile=any edge=yes`. Added a pure-Rust `netsh` rule parser (detects manual rules too) and 1-click **Copy Perintah Admin** fallback buttons.
-- **v1.0.1 fixes included:** Centered window on launch, embedded multi-resolution ProtoDeck icon (`assets/protodeck.ico`), built-in **Uji Sendiri** diagnostics, OS default-route `[Utama]` IP detection, Win32 `MoveFileExW` atomic saves, and disabled 2 MB Axum body limit.
+### What's New in v1.0.3
+- **Modern Glassmorphism Desktop UI:** Atmospheric midnight aurora backdrop with layered radial light blooms, translucent frosted panels/cards with top specular glass reflections & soft shadows, geometric brand emblem, vector glowing status indicators, frosted KPI dashboard strip, and unified glass styling across all 7 views & modals.
+- **Glassmorphism WebDAV File Manager:** True CSS `backdrop-filter: blur(20px)` frosted glass cards over a midnight aurora canvas, translucent search/sort toolbar, gradient drag-and-drop streaming upload zone, and mobile-responsive glass table for Android Chrome.
+- **v1.0.2 & v1.0.1 features included:** Dufs-style WebDAV + `No-Auth` mode (`dufs -A`), native `netsh.exe` Windows 11 Firewall helper (zero PowerShell) + **Copy Perintah Admin**, centered window, embedded multi-resolution icon, **Uji Sendiri** diagnostics, default-route `[Utama]` IP detection, and Win32 `MoveFileExW` atomic saves.
 
 ## Quick Start
 

@@ -1,8 +1,8 @@
-use egui::{CornerRadius, RichText, Stroke};
+use egui::RichText;
 use std::path::Path;
 
 use crate::config::models::GeneralConfig;
-use crate::ui::colors;
+use crate::ui::{colors, glass_card, glass_subpanel, section_header};
 
 pub enum SettingsAction {
     SaveGeneral(GeneralConfig),
@@ -18,17 +18,22 @@ pub fn render_settings_view(
 ) -> Option<SettingsAction> {
     let mut action: Option<SettingsAction> = None;
 
-    ui.heading(RichText::new("PENGATURAN SISTEM & INTEGRASI WINDOWS").color(colors::TEXT_PRIMARY));
-    ui.add_space(8.0);
+    section_header(
+        ui,
+        "Pengaturan Sistem & Integrasi Windows",
+        Some("Atur perilaku System Tray, auto-start Windows, serta lokasi penyimpanan data lokal"),
+    );
+    ui.add_space(12.0);
 
-    egui::Frame::new()
-        .fill(colors::BG_CARD)
-        .stroke(Stroke::new(1.0_f32, colors::BORDER))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(14))
-        .show(ui, |ui| {
-            ui.label(RichText::new("System Tray & Startup").strong().size(14.0));
-            ui.add_space(6.0);
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        glass_card(ui, Some(colors::ACCENT_CYAN), |ui| {
+            ui.label(
+                RichText::new("System Tray & Startup")
+                    .color(colors::TEXT_PRIMARY)
+                    .strong()
+                    .size(14.5),
+            );
+            ui.add_space(8.0);
 
             if ui
                 .checkbox(
@@ -63,44 +68,57 @@ pub fn render_settings_view(
             }
 
             if let Some(msg) = startup_status_msg {
+                ui.add_space(4.0);
                 ui.label(RichText::new(msg).color(colors::ACCENT_CYAN).size(12.0));
             }
         });
 
-    ui.add_space(10.0);
+        ui.add_space(12.0);
 
-    egui::Frame::new()
-        .fill(colors::BG_CARD)
-        .stroke(Stroke::new(1.0_f32, colors::BORDER))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(14))
-        .show(ui, |ui| {
-            ui.label(RichText::new("Lokasi Data & Keamanan Lokal").strong().size(14.0));
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label("Folder Data Aplikasi:");
-                ui.monospace(data_dir.to_string_lossy().to_string());
+        glass_card(ui, Some(colors::ACCENT_INDIGO), |ui| {
+            ui.label(
+                RichText::new("Lokasi Data & Keamanan Lokal")
+                    .color(colors::TEXT_PRIMARY)
+                    .strong()
+                    .size(14.5),
+            );
+            ui.add_space(8.0);
+            glass_subpanel(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Folder Data Aplikasi:").color(colors::TEXT_MUTED));
+                    ui.monospace(
+                        RichText::new(data_dir.to_string_lossy().to_string())
+                            .color(colors::ACCENT_CYAN),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("File Konfigurasi:").color(colors::TEXT_MUTED));
+                    ui.monospace(
+                        RichText::new(config_path.to_string_lossy().to_string())
+                            .color(colors::TEXT_PRIMARY),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("SFTP Host Key (Ed25519):").color(colors::TEXT_MUTED));
+                    ui.monospace(
+                        RichText::new(
+                            data_dir
+                                .join("sftp_host_ed25519.key")
+                                .to_string_lossy()
+                                .to_string(),
+                        )
+                        .color(colors::TEXT_PRIMARY),
+                    );
+                });
             });
-            ui.horizontal(|ui| {
-                ui.label("File Konfigurasi:");
-                ui.monospace(config_path.to_string_lossy().to_string());
-            });
-            ui.horizontal(|ui| {
-                ui.label("SFTP Host Key (Ed25519):");
-                ui.monospace(
-                    data_dir
-                        .join("sftp_host_ed25519.key")
-                        .to_string_lossy()
-                        .to_string(),
-                );
-            });
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             ui.label(
                 RichText::new("Kredensial awal bawaan (first run): username 'admin', password 'protodeck'. Disarankan mengganti password di tab Users & Folders.")
                     .color(colors::STATUS_WARN)
                     .size(12.0),
             );
         });
+    });
 
     action
 }

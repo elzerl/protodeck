@@ -719,51 +719,261 @@ fn render_browser_ui(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ProtoDeck — {title}</title>
 <style>
-  :root {{ --bg:#0f172a; --panel:#1e293b; --line:#334155; --txt:#e2e8f0; --muted:#94a3b8; --cyan:#38bdf8; --green:#22c55e; --red:#ef4444; }}
+  :root {{
+    --bg: #070d1f;
+    --glass: rgba(15, 24, 48, 0.58);
+    --glass-strong: rgba(12, 20, 42, 0.74);
+    --glass-inner: rgba(8, 13, 28, 0.56);
+    --border: rgba(255, 255, 255, 0.13);
+    --border-hi: rgba(125, 211, 252, 0.42);
+    --spec: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+    --shadow: 0 16px 40px rgba(2, 6, 23, 0.48);
+    --txt: #f1f5f9;
+    --sub: #cbd5e1;
+    --muted: #94a3b8;
+    --cyan: #38bdf8;
+    --indigo: #818cf8;
+    --teal: #2dd4bf;
+    --green: #34d399;
+    --red: #f87171;
+  }}
   * {{ box-sizing: border-box; }}
-  body {{ font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--txt); margin: 0; padding: 14px; }}
-  .wrap {{ max-width: 1020px; margin: 0 auto; }}
-  .hdr {{ display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; border-bottom: 1px solid var(--line); padding-bottom: 12px; margin-bottom: 14px; }}
-  .brand {{ display: flex; align-items: center; gap: 10px; }}
-  .brand svg {{ width: 34px; height: 34px; flex-shrink: 0; }}
-  .crumbs {{ font-size: 13.5px; color: var(--muted); margin-top: 3px; word-break: break-word; }}
-  .crumbs a {{ color: var(--cyan); text-decoration: none; }}
-  .crumbs .sep {{ margin: 0 4px; color: #64748b; }}
-  .badge {{ background: var(--panel); border: 1px solid var(--cyan); color: var(--cyan); padding: 4px 10px; border-radius: 99px; font-size: 12px; white-space: nowrap; }}
-  .tools {{ display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; align-items: center; }}
-  .tools input, .tools select {{ background: var(--panel); border: 1px solid var(--line); color: var(--txt); padding: 8px 10px; border-radius: 7px; font-size: 13.5px; }}
+  body {{
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background:
+      radial-gradient(640px circle at 12% 8%, rgba(14, 165, 233, 0.24), transparent 62%),
+      radial-gradient(580px circle at 88% 12%, rgba(99, 102, 241, 0.24), transparent 60%),
+      radial-gradient(540px circle at 72% 88%, rgba(20, 184, 166, 0.18), transparent 60%),
+      radial-gradient(480px circle at 10% 90%, rgba(168, 85, 247, 0.16), transparent 58%),
+      linear-gradient(145deg, #060b1a 0%, #0b142d 50%, #091024 100%);
+    background-attachment: fixed;
+    color: var(--txt);
+    margin: 0;
+    min-height: 100vh;
+    padding: 18px 14px 28px;
+  }}
+  .wrap {{ max-width: 1040px; margin: 0 auto; }}
+  .hdr {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+    background: var(--glass);
+    backdrop-filter: blur(20px) saturate(165%);
+    -webkit-backdrop-filter: blur(20px) saturate(165%);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow), var(--spec);
+    border-radius: 18px;
+    padding: 16px 20px;
+    margin-bottom: 14px;
+  }}
+  .brand {{ display: flex; align-items: center; gap: 12px; }}
+  .brand svg {{
+    width: 38px;
+    height: 38px;
+    flex-shrink: 0;
+    filter: drop-shadow(0 4px 12px rgba(56, 189, 248, 0.35));
+  }}
+  .crumbs {{ font-size: 13px; color: var(--muted); margin-top: 4px; word-break: break-word; }}
+  .crumbs a {{ color: var(--cyan); text-decoration: none; font-weight: 500; }}
+  .crumbs a:hover {{ text-decoration: underline; }}
+  .crumbs .sep {{ margin: 0 5px; color: rgba(148, 163, 184, 0.55); }}
+  .badge {{
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    color: #bae6fd;
+    padding: 6px 14px;
+    border-radius: 99px;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  }}
+  .tools {{
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+    align-items: center;
+    background: var(--glass);
+    backdrop-filter: blur(18px) saturate(155%);
+    -webkit-backdrop-filter: blur(18px) saturate(155%);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow), var(--spec);
+    border-radius: 14px;
+    padding: 10px 12px;
+  }}
+  .tools input, .tools select {{
+    background: var(--glass-inner);
+    border: 1px solid var(--border);
+    color: var(--txt);
+    padding: 9px 12px;
+    border-radius: 10px;
+    font-size: 13.5px;
+    outline: none;
+    transition: border-color 0.18s ease, box-shadow 0.18s ease;
+  }}
+  .tools input:focus, .tools select:focus {{
+    border-color: var(--cyan);
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.18);
+  }}
   .tools input {{ flex: 1; min-width: 180px; }}
-  .upload-box {{ border: 2px dashed var(--cyan); background: rgba(30,41,59,0.85); border-radius: 10px; padding: 14px; margin-bottom: 14px; }}
-  .upload-box.drag {{ background: #0c4a6e; }}
-  .drop-title {{ font-size: 13.5px; margin-bottom: 10px; color: #cbd5e1; }}
+  .upload-box {{
+    border: 1.5px dashed rgba(56, 189, 248, 0.52);
+    background: linear-gradient(135deg, rgba(14, 165, 233, 0.11), rgba(99, 102, 241, 0.11));
+    backdrop-filter: blur(18px) saturate(160%);
+    -webkit-backdrop-filter: blur(18px) saturate(160%);
+    box-shadow: var(--shadow), var(--spec);
+    border-radius: 16px;
+    padding: 16px 18px;
+    margin-bottom: 14px;
+    transition: background 0.18s ease, border-color 0.18s ease, transform 0.18s ease;
+  }}
+  .upload-box.drag {{
+    background: linear-gradient(135deg, rgba(14, 165, 233, 0.28), rgba(99, 102, 241, 0.25));
+    border-color: #7dd3fc;
+    transform: translateY(-1px);
+  }}
+  .drop-title {{ font-size: 13.5px; margin-bottom: 12px; color: var(--sub); }}
   .drop-controls {{ display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }}
-  button, a.act {{ font-family: inherit; cursor: pointer; border-radius: 6px; font-size: 12.5px; font-weight: 600; text-decoration: none; display: inline-flex; align-items: center; padding: 7px 12px; border: 1px solid transparent; }}
-  .btn-primary {{ background: #0284c7; color: #fff; }}
-  .btn-primary:hover {{ background: #0369a1; }}
-  .btn-sec {{ background: var(--panel); border-color: var(--line); color: var(--txt); }}
-  .btn-sec:hover {{ border-color: var(--cyan); }}
-  .btn-del {{ background: #7f1d1d; color: #fecaca; }}
-  .notice {{ background: var(--panel); border-left: 4px solid #f59e0b; padding: 11px 14px; border-radius: 6px; margin-bottom: 14px; font-size: 13.5px; }}
-  #queueList {{ margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }}
-  .q-item {{ background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; font-size: 12.5px; }}
-  .q-bar {{ background: #0b1120; height: 7px; border-radius: 99px; overflow: hidden; margin-top: 5px; }}
-  .q-fill {{ background: var(--cyan); height: 100%; width: 0%; transition: width 0.08s; }}
-  .tbl-wrap {{ overflow-x: auto; background: var(--panel); border-radius: 10px; border: 1px solid var(--line); }}
+  button, a.act {{
+    font-family: inherit;
+    cursor: pointer;
+    border-radius: 10px;
+    font-size: 12.5px;
+    font-weight: 600;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    padding: 8px 14px;
+    border: 1px solid transparent;
+    transition: background 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
+  }}
+  button:active, a.act:active {{ transform: scale(0.98); }}
+  .btn-primary {{
+    background: linear-gradient(135deg, rgba(14, 165, 233, 0.85), rgba(99, 102, 241, 0.85));
+    border-color: rgba(186, 230, 253, 0.45);
+    color: #fff;
+    box-shadow: 0 6px 18px rgba(14, 165, 233, 0.28), var(--spec);
+  }}
+  .btn-primary:hover {{
+    background: linear-gradient(135deg, rgba(56, 189, 248, 0.95), rgba(129, 140, 248, 0.95));
+  }}
+  .btn-sec {{
+    background: rgba(255, 255, 255, 0.08);
+    border-color: var(--border);
+    color: var(--txt);
+  }}
+  .btn-sec:hover {{
+    background: rgba(56, 189, 248, 0.16);
+    border-color: var(--border-hi);
+  }}
+  .btn-del {{
+    background: rgba(239, 68, 68, 0.22);
+    border-color: rgba(248, 113, 113, 0.45);
+    color: #fecaca;
+  }}
+  .btn-del:hover {{ background: rgba(239, 68, 68, 0.36); color: #fff; }}
+  .notice {{
+    background: rgba(245, 158, 11, 0.12);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border: 1px solid rgba(251, 191, 36, 0.35);
+    border-left: 4px solid #fbbf24;
+    padding: 12px 16px;
+    border-radius: 12px;
+    margin-bottom: 14px;
+    font-size: 13.5px;
+    color: #fef3c7;
+  }}
+  #queueList {{ margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }}
+  .q-item {{
+    background: var(--glass-inner);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 9px 12px;
+    font-size: 12.5px;
+  }}
+  .q-bar {{
+    background: rgba(255, 255, 255, 0.08);
+    height: 7px;
+    border-radius: 99px;
+    overflow: hidden;
+    margin-top: 6px;
+  }}
+  .q-fill {{
+    background: linear-gradient(90deg, var(--cyan), var(--teal));
+    height: 100%;
+    width: 0%;
+    transition: width 0.08s;
+  }}
+  .tbl-wrap {{
+    overflow-x: auto;
+    background: var(--glass);
+    backdrop-filter: blur(20px) saturate(165%);
+    -webkit-backdrop-filter: blur(20px) saturate(165%);
+    border-radius: 18px;
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow), var(--spec);
+  }}
   table {{ width: 100%; border-collapse: collapse; min-width: 480px; }}
-  th, td {{ text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); }}
-  th {{ background: #0b1120; color: var(--muted); font-size: 12.5px; }}
+  th, td {{ text-align: left; padding: 12px 15px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }}
+  th {{
+    background: rgba(8, 13, 28, 0.45);
+    color: var(--muted);
+    font-size: 11.5px;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }}
+  tbody tr {{ transition: background 0.14s ease; }}
+  tbody tr:hover {{ background: rgba(56, 189, 248, 0.08); }}
   tr:last-child td {{ border-bottom: none; }}
-  a.item-link {{ color: var(--cyan); text-decoration: none; font-weight: 500; word-break: break-word; }}
-  a.item-link:hover {{ text-decoration: underline; }}
-  .mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; white-space: nowrap; }}
+  a.item-link {{ color: #e0f2fe; text-decoration: none; font-weight: 500; word-break: break-word; }}
+  a.item-link:hover {{ color: var(--cyan); text-decoration: underline; }}
+  .mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; white-space: nowrap; color: var(--sub); }}
   .muted {{ color: var(--muted); font-size: 12px; white-space: nowrap; }}
   .acts {{ text-align: right; white-space: nowrap; }}
-  .act {{ padding: 4px 8px; margin-left: 4px; background: var(--bg); border: 1px solid var(--line); color: var(--txt); font-size: 11.5px; }}
-  .act:hover {{ border-color: var(--cyan); }}
-  .act-del {{ color: #fca5a5; border-color: #7f1d1d; }}
-  .act-del:hover {{ background: #7f1d1d; color: #fff; }}
-  .foot {{ margin-top: 12px; color: var(--muted); font-size: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }}
+  .act {{
+    padding: 5px 10px;
+    margin-left: 5px;
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid var(--border);
+    color: var(--txt);
+    font-size: 11.5px;
+    border-radius: 8px;
+  }}
+  .act:hover {{
+    background: rgba(56, 189, 248, 0.18);
+    border-color: var(--border-hi);
+    color: #fff;
+  }}
+  .act-del {{
+    color: #fca5a5;
+    background: rgba(239, 68, 68, 0.12);
+    border-color: rgba(248, 113, 113, 0.35);
+  }}
+  .act-del:hover {{
+    background: rgba(239, 68, 68, 0.34);
+    border-color: rgba(248, 113, 113, 0.65);
+    color: #fff;
+  }}
+  .foot {{
+    margin-top: 14px;
+    color: var(--muted);
+    font-size: 12px;
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 0 6px;
+  }}
   .foot a {{ color: var(--cyan); text-decoration: none; }}
+  @media (max-width: 640px) {{
+    body {{ padding: 12px 10px 24px; }}
+    .hdr {{ padding: 14px; border-radius: 14px; }}
+    th, td {{ padding: 10px 10px; }}
+  }}
 </style>
 </head>
 <body>

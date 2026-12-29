@@ -25,7 +25,10 @@ use crate::ui::security_view::{render_security_view, SecurityAction, SecurityVie
 use crate::ui::settings_view::{render_settings_view, SettingsAction};
 use crate::ui::sidebar::render_sidebar;
 use crate::ui::tray::{SystemTrayManager, TrayCommand};
-use crate::ui::{apply_dark_theme, colors, ActiveTab};
+use crate::ui::{
+    apply_dark_theme, colors, glass_accent_button, paint_aurora_backdrop, paint_brand_emblem,
+    pill_badge, status_dot_glow, ActiveTab,
+};
 
 /// Commands dispatched from UI thread to decoupled Tokio backend runtime via unbounded mpsc channel.
 #[derive(Debug)]
@@ -394,47 +397,85 @@ impl eframe::App for ProtoDeckApp {
         }
         ctx.request_repaint_after(Duration::from_millis(250));
 
-        // 1. TOP BAR
+        // Paint atmospheric midnight aurora mesh behind all translucent glass panels
+        paint_aurora_backdrop(ctx);
+
+        // 1. TOP BAR (Frosted Glass Header)
         egui::TopBottomPanel::top("top_bar")
-            .exact_height(46.0)
+            .exact_height(56.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(colors::GLASS_TOPBAR)
+                    .inner_margin(egui::Margin::symmetric(16, 8))
+                    .stroke(egui::Stroke::new(1.0_f32, colors::DIVIDER)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
+                    paint_brand_emblem(ui, 28.0);
+                    ui.add_space(4.0);
                     ui.label(
-                        RichText::new("ProtoDeck v1.0.2")
-                            .color(colors::ACCENT_CYAN)
+                        RichText::new("ProtoDeck")
+                            .color(colors::TEXT_PRIMARY)
                             .strong()
-                            .size(16.0),
+                            .size(17.5),
                     );
-                    ui.separator();
-                    ui.label(RichText::new("Active IP:").color(colors::TEXT_MUTED));
-                    egui::ComboBox::from_id_salt("active_ip_selector")
-                        .selected_text(&self.selected_display_ip)
-                        .show_ui(ui, |ui| {
-                            for iface in &self.interfaces {
-                                let ip_str = iface.ip.to_string();
-                                if ui
-                                    .selectable_value(
-                                        &mut self.selected_display_ip,
-                                        ip_str.clone(),
-                                        iface.display_label(),
+                    pill_badge(
+                        ui,
+                        "v1.0.3",
+                        egui::Color32::from_rgb(14, 64, 110),
+                        colors::ACCENT_CYAN,
+                    );
+                    ui.add_space(10.0);
+
+                    // Frosted IP selector pill
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 12))
+                        .stroke(egui::Stroke::new(1.0_f32, colors::BORDER))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(10, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Active IP")
+                                        .color(colors::TEXT_MUTED)
+                                        .size(12.0),
+                                );
+                                egui::ComboBox::from_id_salt("active_ip_selector")
+                                    .selected_text(
+                                        RichText::new(&self.selected_display_ip)
+                                            .monospace()
+                                            .color(colors::ACCENT_CYAN)
+                                            .strong(),
                                     )
-                                    .changed()
-                                {
-                                    self.config.general.preferred_display_ip = Some(ip_str);
-                                    self.save_config();
-                                }
-                            }
+                                    .show_ui(ui, |ui| {
+                                        for iface in &self.interfaces {
+                                            let ip_str = iface.ip.to_string();
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.selected_display_ip,
+                                                    ip_str.clone(),
+                                                    iface.display_label(),
+                                                )
+                                                .changed()
+                                            {
+                                                self.config.general.preferred_display_ip =
+                                                    Some(ip_str);
+                                                self.save_config();
+                                            }
+                                        }
+                                    });
+                            });
                         });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .button(RichText::new("Stop All").color(colors::STATUS_ERR).strong())
+                            .add(glass_accent_button("Stop All", colors::STATUS_ERR))
                             .clicked()
                         {
                             let _ = self.cmd_tx.send(BackendCommand::StopAll);
                         }
                         if ui
-                            .button(RichText::new("Start All").color(colors::STATUS_ON).strong())
+                            .add(glass_accent_button("Start All", colors::STATUS_ON))
                             .clicked()
                         {
                             let _ = self.cmd_tx.send(BackendCommand::StartAll {
@@ -446,9 +487,15 @@ impl eframe::App for ProtoDeckApp {
                 });
             });
 
-        // 2. BOTTOM STATUS BAR
+        // 2. BOTTOM STATUS BAR (Frosted Telemetry Strip)
         egui::TopBottomPanel::bottom("status_bar")
-            .exact_height(28.0)
+            .exact_height(32.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(colors::GLASS_STATUSBAR)
+                    .inner_margin(egui::Margin::symmetric(16, 5))
+                    .stroke(egui::Stroke::new(1.0_f32, colors::DIVIDER)),
+            )
             .show(ctx, |ui| {
                 let running_count = statuses.values().filter(|s| s.is_running()).count();
                 let fw_summary = if self.firewall_statuses.values().any(|s| s.is_ok()) {
@@ -460,6 +507,15 @@ impl eframe::App for ProtoDeckApp {
                 };
 
                 ui.horizontal_centered(|ui| {
+                    status_dot_glow(
+                        ui,
+                        if running_count > 0 {
+                            colors::STATUS_ON
+                        } else {
+                            colors::STATUS_OFF
+                        },
+                        running_count > 0,
+                    );
                     ui.label(
                         RichText::new(if running_count > 0 {
                             format!("Active ({} server)", running_count)
@@ -471,38 +527,50 @@ impl eframe::App for ProtoDeckApp {
                         } else {
                             colors::TEXT_MUTED
                         })
+                        .strong()
                         .size(12.0),
                     );
                     ui.separator();
                     ui.label(
                         RichText::new(format!("Connections: {}", telemetry_snap.active_connections))
+                            .color(colors::TEXT_SECONDARY)
                             .size(12.0),
                     );
                     ui.separator();
                     ui.label(
                         RichText::new(format!("Up: {:.2} MB/s", telemetry_snap.total_up_mbps))
                             .color(colors::STATUS_ON)
-                            .size(12.0),
+                            .monospace()
+                            .size(11.5),
                     );
                     ui.separator();
                     ui.label(
                         RichText::new(format!("Down: {:.2} MB/s", telemetry_snap.total_down_mbps))
                             .color(colors::ACCENT_CYAN)
-                            .size(12.0),
+                            .monospace()
+                            .size(11.5),
                     );
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!("Firewall: {}", fw_summary.0))
-                            .color(fw_summary.1)
-                            .size(12.0),
-                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("Firewall: {}", fw_summary.0))
+                                .color(fw_summary.1)
+                                .strong()
+                                .size(11.5),
+                        );
+                    });
                 });
             });
 
-        // 3. LEFT SIDEBAR
+        // 3. LEFT SIDEBAR (Translucent Glass Rail)
         egui::SidePanel::left("left_sidebar")
-            .default_width(210.0)
+            .exact_width(228.0)
             .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(colors::GLASS_SIDEBAR)
+                    .inner_margin(egui::Margin::symmetric(12, 12))
+                    .stroke(egui::Stroke::new(1.0_f32, colors::DIVIDER)),
+            )
             .show(ctx, |ui| {
                 render_sidebar(
                     ui,
@@ -514,8 +582,14 @@ impl eframe::App for ProtoDeckApp {
                 );
             });
 
-        // 4. MAIN WORKSPACE
-        egui::CentralPanel::default().show(ctx, |ui| match self.active_tab {
+        // 4. MAIN WORKSPACE (Transparent over Aurora Backdrop)
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(egui::Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin::same(18)),
+            )
+            .show(ctx, |ui| match self.active_tab {
             ActiveTab::Profiles => {
                 if let Some(act) = render_profiles_view(
                     ctx,
