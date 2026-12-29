@@ -28,13 +28,13 @@ ProtoDeck separates the `egui` UI thread from the `tokio` networking runtime usi
 
 ## Prebuilt Windows Binary
 
-- **Windows x64 portable executable (`v1.0.4`):** [dist/protodeck.exe](dist/protodeck.exe)
+- **Windows x64 portable executable (`v1.0.5`):** [dist/protodeck.exe](dist/protodeck.exe)
 - **SHA-256 checksum:** [dist/SHA256SUMS.txt](dist/SHA256SUMS.txt)
 
-### What's New in v1.0.4
+### What's New in v1.0.5
+- **Centered Master Password Lock Screen:** Fixed lock screen alignment using `egui::Area` (`Align2::CENTER_CENTER`) so the frosted unlock card stays perfectly centered horizontally and vertically across all window sizes and Windows DPI scales.
 - **Clean Professional Glass UI (No Colorful Background):** Minimalist monochrome charcoal & frosted graphite glass surfaces with crisp hairline specular borders and an understated steel-blue accent — across both the desktop app and the WebDAV browser file manager.
-- **Master Password Lock Screen:** Protect access to ProtoDeck on startup (and via 1-click **Kunci** in the top bar) using Argon2id password hashing, cooldown protection, and full Enable / Change / Disable controls in **Settings** while background Auto-Start servers keep running.
-- **GitHub Sync Check for Updates & Auto-Update:** Automatically checks `elzerl/protodeck` on GitHub for new versions, downloads `dist/protodeck.exe` with live progress, strictly verifies the SHA-256 checksum from `dist/SHA256SUMS.txt` and Windows PE header, then swaps and restarts ProtoDeck automatically (with toggles for auto-check & automatic installation).
+- **GitHub Sync Check for Updates & Auto-Update:** Automatically checks `elzerl/protodeck` on GitHub for new versions, downloads `dist/protodeck.exe` with live progress, verifies SHA-256 from `dist/SHA256SUMS.txt`, and swaps + restarts automatically.
 - **Previous features included:** Dufs-style WebDAV + `No-Auth` mode (`dufs -A`), native `netsh.exe` Windows 11 Firewall helper (zero PowerShell) + **Copy Perintah Admin**, centered window, embedded multi-resolution icon, **Uji Sendiri** diagnostics, and Win32 `MoveFileExW` atomic saves.
 
 ## Quick Start

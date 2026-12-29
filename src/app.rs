@@ -432,101 +432,105 @@ impl ProtoDeckApp {
         statuses: &HashMap<String, ProfileRunState>,
     ) {
         let running_count = statuses.values().filter(|s| s.is_running()).count();
+
+        // Clean full-viewport backdrop panel
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(egui::Color32::TRANSPARENT)
-                    .inner_margin(egui::Margin::same(24)),
-            )
+            .frame(egui::Frame::new().fill(egui::Color32::TRANSPARENT))
+            .show(ctx, |_ui| {});
+
+        let screen = ctx.screen_rect();
+        let inner_w = 340.0_f32.min((screen.width() - 80.0).max(240.0));
+
+        // Mathematically exact horizontal & vertical centering at any window size or DPI scale
+        egui::Area::new(egui::Id::new("protodeck_lock_card"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .movable(false)
             .show(ctx, |ui| {
-                let avail = ui.available_size();
-                let card_w = 370.0_f32.min((avail.x - 32.0).max(260.0));
-                let top_pad = ((avail.y - 290.0) * 0.42).max(20.0);
-                ui.add_space(top_pad);
+                glass_card(ui, None, |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
 
-                ui.horizontal(|ui| {
-                    let side_pad = ((avail.x - card_w) * 0.5).max(0.0);
-                    ui.add_space(side_pad);
-                    ui.allocate_ui(egui::vec2(card_w, 0.0), |ui| {
-                        glass_card(ui, None, |ui| {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(4.0);
-                                paint_brand_emblem(ui, 40.0);
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new("ProtoDeck Terkunci")
-                                        .color(colors::TEXT_PRIMARY)
-                                        .strong()
-                                        .size(18.5),
-                                );
-                                ui.label(
-                                    RichText::new(
-                                        "Masukkan Master Password untuk membuka aplikasi",
-                                    )
-                                    .color(colors::TEXT_MUTED)
-                                    .size(12.0),
-                                );
-                            });
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(6.0);
+                        paint_brand_emblem(ui, 42.0);
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("ProtoDeck Terkunci")
+                                .color(colors::TEXT_PRIMARY)
+                                .strong()
+                                .size(19.0),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("Masukkan Master Password untuk membuka aplikasi")
+                                .color(colors::TEXT_MUTED)
+                                .size(12.0),
+                        );
+                    });
 
-                            ui.add_space(16.0);
+                    ui.add_space(18.0);
 
-                            let edit = ui.add_sized(
-                                egui::vec2(ui.available_width(), 34.0),
-                                egui::TextEdit::singleline(&mut self.lock_pw_input)
-                                    .password(!self.lock_show_pw)
-                                    .hint_text("Master Password..."),
-                            );
-                            if self.lock_focus_requested {
-                                edit.request_focus();
-                                self.lock_focus_requested = false;
-                            }
-                            let pressed_enter =
-                                edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let edit = ui.add_sized(
+                        egui::vec2(inner_w, 34.0),
+                        egui::TextEdit::singleline(&mut self.lock_pw_input)
+                            .password(!self.lock_show_pw)
+                            .hint_text("Master Password..."),
+                    );
+                    if self.lock_focus_requested {
+                        edit.request_focus();
+                        self.lock_focus_requested = false;
+                    }
+                    let pressed_enter =
+                        (edit.lost_focus() || !self.lock_pw_input.is_empty())
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-                            ui.add_space(6.0);
-                            ui.checkbox(&mut self.lock_show_pw, "Tampilkan password");
+                    ui.add_space(6.0);
+                    ui.checkbox(&mut self.lock_show_pw, "Tampilkan password");
 
-                            if let Some(err) = &self.lock_error {
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(err).color(colors::STATUS_ERR).size(12.0));
-                            }
+                    if let Some(err) = &self.lock_error {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(err).color(colors::STATUS_ERR).size(12.0));
+                    }
 
-                            ui.add_space(10.0);
-                            let unlock_clicked = ui
-                                .add_sized(
-                                    egui::vec2(ui.available_width(), 36.0),
-                                    glass_accent_button("Buka Aplikasi", colors::ACCENT_CYAN),
+                    ui.add_space(12.0);
+                    let unlock_clicked = ui
+                        .add_sized(
+                            egui::vec2(inner_w, 36.0),
+                            glass_accent_button("Buka Aplikasi", colors::ACCENT_CYAN),
+                        )
+                        .clicked();
+
+                    if unlock_clicked || pressed_enter {
+                        self.attempt_unlock();
+                    }
+
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.vertical_centered(|ui| {
+                        ui.horizontal(|ui| {
+                            let status_text = if running_count > 0 {
+                                format!(
+                                    "{} server tetap berjalan di latar belakang",
+                                    running_count
                                 )
-                                .clicked();
-
-                            if unlock_clicked || pressed_enter {
-                                self.attempt_unlock();
-                            }
-
-                            ui.add_space(10.0);
-                            ui.horizontal(|ui| {
-                                status_dot_glow(
-                                    ui,
-                                    if running_count > 0 {
-                                        colors::STATUS_ON
-                                    } else {
-                                        colors::STATUS_OFF
-                                    },
-                                    running_count > 0,
-                                );
-                                ui.label(
-                                    RichText::new(if running_count > 0 {
-                                        format!(
-                                            "{} server tetap berjalan di latar belakang",
-                                            running_count
-                                        )
-                                    } else {
-                                        format!("ProtoDeck v{}", CURRENT_VERSION)
-                                    })
+                            } else {
+                                format!("ProtoDeck v{}", CURRENT_VERSION)
+                            };
+                            status_dot_glow(
+                                ui,
+                                if running_count > 0 {
+                                    colors::STATUS_ON
+                                } else {
+                                    colors::STATUS_OFF
+                                },
+                                running_count > 0,
+                            );
+                            ui.label(
+                                RichText::new(status_text)
                                     .color(colors::TEXT_MUTED)
                                     .size(11.5),
-                                );
-                            });
+                            );
                         });
                     });
                 });
