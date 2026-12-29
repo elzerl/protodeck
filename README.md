@@ -28,14 +28,13 @@ ProtoDeck separates the `egui` UI thread from the `tokio` networking runtime usi
 
 ## Prebuilt Windows Binary
 
-- **Windows x64 portable executable (`v1.0.1`):** [dist/protodeck.exe](dist/protodeck.exe)
+- **Windows x64 portable executable (`v1.0.2`):** [dist/protodeck.exe](dist/protodeck.exe)
 - **SHA-256 checksum:** [dist/SHA256SUMS.txt](dist/SHA256SUMS.txt)
 
-### What's New in v1.0.1
-- Window starts **centered** on screen with an embedded multi-resolution **ProtoDeck icon** (`assets/protodeck.ico`) in Explorer, Taskbar, Titlebar, and System Tray.
-- **Built-in "Uji Sendiri" (Self-Test)** diagnostics on every profile card (tests server bind, Active IP vs. OS default route, local & LAN reachability, Windows Firewall + Block rule detection, virtual mounts, and CIDR/auto-ban status).
-- **Windows 11 Firewall Fix:** Encoded PowerShell UAC helper (`ShellExecuteExW` with wait) removes Windows Defender Inbound Block rules for `protodeck.exe` and configures Allow rules for both app and TCP ports (`Profile=Any`, `RemoteAddress=Any`).
-- **WebDAV & Mobile Browser Fixes:** Disabled Axum's 2 MB body limit for large mobile uploads, fixed atomic file overwrite on Windows (`MoveFileExW`), added `?action=mkdir`, upload progress bar, `/__protodeck_health`, `/favicon.ico`, and clean RFC 3986 file URLs.
+### What's New in v1.0.2
+- **Dufs-Style WebDAV & Web File Manager:** Added **`No-Auth` mode (like `dufs -A`)**, interactive breadcrumbs, live search & sort, streaming `PUT` multi-file upload queue with progress (`%`, `MB/s`) & cancel, inline **`+ Folder Baru`** (`MKCOL`), **`Ubah Nama`** (`MOVE`), **`Hapus`** (`DELETE`), **`Unduh`**, and `?json` directory listing. (`StrictBasic` remains untouched for Android X-plore compatibility.)
+- **Native Windows 11 Firewall Fix (`netsh.exe`, zero PowerShell):** Replaced PowerShell `-EncodedCommand` (often blocked by office Defender ASR/GPO) with a native temp `.cmd` script invoking `%SystemRoot%\System32\netsh.exe` via COM-initialized `ShellExecuteExW`, removing `Block`/`LocalSubnet` rules and enabling `remoteip=any profile=any edge=yes`. Added a pure-Rust `netsh` rule parser (detects manual rules too) and 1-click **Copy Perintah Admin** fallback buttons.
+- **v1.0.1 fixes included:** Centered window on launch, embedded multi-resolution ProtoDeck icon (`assets/protodeck.ico`), built-in **Uji Sendiri** diagnostics, OS default-route `[Utama]` IP detection, Win32 `MoveFileExW` atomic saves, and disabled 2 MB Axum body limit.
 
 ## Quick Start
 

@@ -89,7 +89,7 @@ fn main() -> Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ProtoDeck v1.0.1 — Multi-Protocol File Server")
+            .with_title("ProtoDeck v1.0.2 — Multi-Protocol File Server")
             .with_inner_size([1040.0, 660.0])
             .with_min_inner_size([820.0, 520.0])
             .with_icon(std::sync::Arc::new(protodeck::ui::icon::window_icon_data())),

@@ -45,6 +45,7 @@ impl ProtocolKind {
 #[serde(rename_all = "snake_case")]
 pub enum WebDavAuthMode {
     StrictBasic,
+    NoAuth,
     Digest,
     PrefixNoAuth,
 }
@@ -53,6 +54,7 @@ impl WebDavAuthMode {
     pub fn label(&self) -> &'static str {
         match self {
             WebDavAuthMode::StrictBasic => "Strict Basic Auth (X-plore)",
+            WebDavAuthMode::NoAuth => "No-Auth / Langsung Buka (seperti Dufs -A)",
             WebDavAuthMode::Digest => "HTTP Digest Auth",
             WebDavAuthMode::PrefixNoAuth => "No-Auth + Secret Path Prefix",
         }
@@ -61,6 +63,7 @@ impl WebDavAuthMode {
     pub fn short_label(&self) -> &'static str {
         match self {
             WebDavAuthMode::StrictBasic => "Basic",
+            WebDavAuthMode::NoAuth => "No-Auth (Dufs)",
             WebDavAuthMode::Digest => "Digest",
             WebDavAuthMode::PrefixNoAuth => "Secret Prefix",
         }

@@ -334,6 +334,19 @@ pub fn render_profiles_view(
                                                 profile.id.clone(),
                                             ));
                                         }
+                                        if ui.small_button("Copy Perintah Admin").clicked() {
+                                            let exe = std::env::current_exe().ok();
+                                            let cmds =
+                                                crate::network::firewall::build_manual_admin_commands(
+                                                    profile,
+                                                    exe.as_deref(),
+                                                );
+                                            ctx.copy_text(cmds);
+                                            state.copied_toast = Some((
+                                                "Perintah netsh disalin! Paste di CMD (Run as Administrator).".to_string(),
+                                                std::time::Instant::now(),
+                                            ));
+                                        }
                                     });
                                 });
                         }
@@ -454,6 +467,11 @@ pub fn render_profiles_view(
                                     &mut editor.draft.webdav_auth_mode,
                                     WebDavAuthMode::StrictBasic,
                                     WebDavAuthMode::StrictBasic.label(),
+                                );
+                                ui.selectable_value(
+                                    &mut editor.draft.webdav_auth_mode,
+                                    WebDavAuthMode::NoAuth,
+                                    WebDavAuthMode::NoAuth.label(),
                                 );
                                 ui.selectable_value(
                                     &mut editor.draft.webdav_auth_mode,
@@ -670,7 +688,14 @@ pub fn render_profiles_view(
                                         "Auth Type   : {}",
                                         profile.webdav_auth_mode.label()
                                     ));
-                                    ui.monospace(format!("Username    : {}", first_user));
+                                    if matches!(
+                                        profile.webdav_auth_mode,
+                                        WebDavAuthMode::NoAuth | WebDavAuthMode::PrefixNoAuth
+                                    ) {
+                                        ui.monospace("Login       : Tanpa password (kosongkan di X-plore)");
+                                    } else {
+                                        ui.monospace(format!("Username    : {}", first_user));
+                                    }
                                 }
                                 ProtocolKind::Sftp => {
                                     ui.monospace("Server Type : SSH File Transfer (SFTP)");
@@ -836,6 +861,21 @@ pub fn render_profiles_view(
                             {
                                 action =
                                     Some(ProfileAction::ApplyFirewall(report.profile_id.clone()));
+                            }
+                            if ui.button("Copy Perintah Admin").clicked() {
+                                if let Some(p) = profiles.iter().find(|p| p.id == report.profile_id)
+                                {
+                                    let exe = std::env::current_exe().ok();
+                                    let cmds = crate::network::firewall::build_manual_admin_commands(
+                                        p,
+                                        exe.as_deref(),
+                                    );
+                                    ctx.copy_text(cmds);
+                                    state.copied_toast = Some((
+                                        "Perintah netsh disalin! Paste di CMD (Run as Administrator).".to_string(),
+                                        std::time::Instant::now(),
+                                    ));
+                                }
                             }
                         }
                     });

@@ -2,7 +2,7 @@ use egui::{Color32, CornerRadius, RichText, Stroke};
 use std::collections::HashMap;
 
 use crate::config::models::ServerProfile;
-use crate::network::firewall::{build_netsh_add_command, FirewallRuleStatus};
+use crate::network::firewall::{build_manual_admin_commands, FirewallRuleStatus};
 use crate::network::interfaces::{check_port_available, NetworkInterfaceInfo, PortCheckResult};
 use crate::ui::{colors, pill_badge};
 
@@ -128,7 +128,7 @@ pub fn render_network_view(
 
         ui.add_space(10.0);
 
-        // 3. 1-Click Windows Firewall Manager (remoteip=any via PowerShell EncodedCommand)
+        // 3. 1-Click Windows Firewall Manager (native netsh.exe, zero PowerShell)
         egui::Frame::new()
             .fill(colors::BG_CARD)
             .stroke(Stroke::new(1.0_f32, colors::BORDER))
@@ -136,12 +136,12 @@ pub fn render_network_view(
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new("1-Click Windows Firewall Manager (remoteip=any)")
+                    RichText::new("1-Click Windows Firewall Manager (Native netsh.exe)")
                         .strong()
                         .size(14.0),
                 );
                 ui.label(
-                    RichText::new("Otomatis menghapus aturan BLOCK untuk protodeck.exe dan membuat aturan Inbound ALLOW TCP (Profile Any, RemoteIP Any) melalui UAC elevation.")
+                    RichText::new("Menggunakan netsh.exe bawaan Windows (tanpa PowerShell) untuk menghapus aturan BLOCK/LocalSubnet dan membuka Inbound ALLOW TCP dengan remoteip=any, profile=any, edge=yes.")
                         .color(colors::TEXT_MUTED)
                         .size(12.0),
                 );
@@ -182,7 +182,7 @@ pub fn render_network_view(
                             });
 
                             ui.add_space(4.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 let btn_label = if firewall_busy {
                                     "Memproses UAC..."
                                 } else {
@@ -201,6 +201,17 @@ pub fn render_network_view(
                                 {
                                     action = Some(NetworkAction::ApplyFirewall(profile.id.clone()));
                                 }
+                                if ui.small_button("Copy Perintah Admin").clicked() {
+                                    let exe = std::env::current_exe().ok();
+                                    let cmds = build_manual_admin_commands(
+                                        profile,
+                                        exe.as_deref(),
+                                    );
+                                    ui.ctx().copy_text(cmds);
+                                    state.last_firewall_msg = Some(
+                                        "Perintah netsh disalin! Paste di CMD (Run as Administrator).".to_string(),
+                                    );
+                                }
                                 if ui
                                     .add_enabled(
                                         !firewall_busy,
@@ -215,8 +226,12 @@ pub fn render_network_view(
                                 }
                             });
 
-                            ui.collapsing("Lihat perintah netsh (setara)", |ui| {
-                                ui.monospace(build_netsh_add_command(profile));
+                            ui.collapsing("Lihat perintah netsh manual", |ui| {
+                                let exe = std::env::current_exe().ok();
+                                ui.monospace(build_manual_admin_commands(
+                                    profile,
+                                    exe.as_deref(),
+                                ));
                             });
                         });
                     ui.add_space(6.0);

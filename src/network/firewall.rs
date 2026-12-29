@@ -1,8 +1,7 @@
 use anyhow::Result;
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use std::path::Path;
 
-use crate::config::models::{ProtocolKind, ServerProfile};
+use crate::config::models::ServerProfile;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FirewallRuleStatus {
@@ -31,7 +30,37 @@ impl FirewallRuleStatus {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ParsedFirewallRule {
+    pub name: String,
+    pub enabled: bool,
+    pub direction_in: bool,
+    pub action_allow: bool,
+    pub action_block: bool,
+    pub protocol: String,
+    pub local_port: String,
+    pub remote_ip: String,
+    pub program: String,
+    pub profiles: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FirewallEval {
+    pub status: FirewallRuleStatus,
+    pub has_blocking_app_rule: bool,
+    pub matched_rule_summary: Option<String>,
+}
+
+pub const APP_INBOUND_RULE_NAME: &str = "ProtoDeck-App-Inbound";
+const LEGACY_APP_INBOUND_RULE_NAME: &str = "ProtoDeck - App Inbound";
+
+/// Safe ASCII rule name without spaces or parentheses for reliable `netsh` handling.
 pub fn rule_name_for_profile(profile: &ServerProfile) -> String {
+    let proto_clean = profile.protocol.label().replace('/', "-");
+    format!("ProtoDeck-{}-{}", proto_clean, profile.port)
+}
+
+fn legacy_rule_name_for_profile(profile: &ServerProfile) -> String {
     let clean_name: String = profile
         .name
         .chars()
@@ -45,27 +74,12 @@ pub fn rule_name_for_profile(profile: &ServerProfile) -> String {
     )
 }
 
-pub const APP_INBOUND_RULE_NAME: &str = "ProtoDeck - App Inbound";
-
-fn ps_escape_single(s: &str) -> String {
-    s.replace('\'', "''")
-}
-
-/// Encode a PowerShell script as UTF-16LE Base64 for `-EncodedCommand`, avoiding all cmd.exe quoting issues.
-pub fn encode_powershell_utf16le_base64(script: &str) -> String {
-    let mut bytes = Vec::with_capacity(script.len() * 2);
-    for unit in script.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_le_bytes());
-    }
-    BASE64.encode(bytes)
-}
-
-/// Build the legacy `netsh` preview string (kept for display/inspection).
+/// Build the clean `netsh` command string that opens cross-gateway (`remoteip=any`) inbound TCP access.
 pub fn build_netsh_add_command(profile: &ServerProfile) -> String {
     let rule_name = rule_name_for_profile(profile);
     let ports = profile.firewall_ports_spec();
     format!(
-        "netsh advfirewall firewall delete rule name=\"{rule}\" >nul 2>&1 & netsh advfirewall firewall add rule name=\"{rule}\" dir=in action=allow protocol=TCP localport={ports} remoteip=any profile=any enable=yes",
+        "netsh advfirewall firewall delete rule name=\"{rule}\" >nul 2>&1 & netsh advfirewall firewall add rule name=\"{rule}\" dir=in action=allow protocol=TCP localport={ports} remoteip=any profile=any enable=yes edge=yes",
         rule = rule_name,
         ports = ports
     )
@@ -79,185 +93,421 @@ pub fn build_netsh_delete_command(profile: &ServerProfile) -> String {
     )
 }
 
-/// Build a PowerShell script that:
-/// 1. Removes any Windows Defender Inbound **Block** rules targeting `exe_path` (which override Allow rules).
-/// 2. Creates/replaces an Inbound Allow rule for `exe_path` on Profile=Any, RemoteAddress=Any.
-/// 3. Creates/replaces the TCP port rule for `profile` on Profile=Any, RemoteAddress=Any (including FTP passive ports).
-/// Falls back to `netsh` if `New-NetFirewallRule` is unavailable.
-pub fn build_firewall_apply_powershell(profile: &ServerProfile, exe_path: Option<&Path>) -> String {
-    let rule_name = ps_escape_single(&rule_name_for_profile(profile));
-    let app_rule_name = ps_escape_single(APP_INBOUND_RULE_NAME);
-    let netsh_ports = profile.firewall_ports_spec();
-    let ps_ports = match profile.protocol {
-        ProtocolKind::Ftp
-            if profile.ftp_passive_start > 0
-                && profile.ftp_passive_end >= profile.ftp_passive_start =>
-        {
-            format!(
-                "@('{}','{}-{}')",
-                profile.port, profile.ftp_passive_start, profile.ftp_passive_end
-            )
-        }
-        _ => format!("@('{}')", profile.port),
-    };
-
-    let mut script = String::from("$ErrorActionPreference = 'Stop'\n");
+/// Copy-pasteable commands for running manually inside an Administrator Command Prompt.
+pub fn build_manual_admin_commands(profile: &ServerProfile, exe_path: Option<&Path>) -> String {
+    let rule_name = rule_name_for_profile(profile);
+    let ports = profile.firewall_ports_spec();
+    let mut lines = Vec::new();
     if let Some(exe) = exe_path {
-        let exe_str = ps_escape_single(&exe.to_string_lossy());
-        script.push_str(&format!(
-            r#"$exe = '{exe_str}'
-Get-NetFirewallRule -Direction Inbound -Action Block -ErrorAction SilentlyContinue | ForEach-Object {{
-    $af = $_ | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
-    if ($af -and $af.Program -ieq $exe) {{
-        Remove-NetFirewallRule -Name $_.Name -ErrorAction SilentlyContinue
-    }}
-}}
-Get-NetFirewallRule -DisplayName '{app_rule_name}' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-try {{
-    New-NetFirewallRule -DisplayName '{app_rule_name}' -Program $exe -Direction Inbound -Action Allow -Profile Any -RemoteAddress Any -Enabled True | Out-Null
-}} catch {{
-    & netsh advfirewall firewall delete rule name="{app_rule_name}" | Out-Null
-    & netsh advfirewall firewall add rule name="{app_rule_name}" dir=in action=allow program="$exe" remoteip=any profile=any enable=yes | Out-Null
-}}
-"#,
-            exe_str = exe_str,
-            app_rule_name = app_rule_name
+        let exe_s = exe.to_string_lossy();
+        lines.push(format!(
+            "netsh advfirewall firewall delete rule name=all program=\"{}\"",
+            exe_s
+        ));
+        lines.push(format!(
+            "netsh advfirewall firewall delete rule name=\"{}\"",
+            APP_INBOUND_RULE_NAME
+        ));
+        lines.push(format!(
+            "netsh advfirewall firewall add rule name=\"{}\" dir=in action=allow program=\"{}\" enable=yes profile=any remoteip=any edge=yes",
+            APP_INBOUND_RULE_NAME, exe_s
+        ));
+    }
+    lines.push(format!(
+        "netsh advfirewall firewall delete rule name=\"{}\"",
+        rule_name
+    ));
+    lines.push(format!(
+        "netsh advfirewall firewall add rule name=\"{}\" dir=in action=allow protocol=TCP localport={} enable=yes profile=any remoteip=any edge=yes",
+        rule_name, ports
+    ));
+    lines.join("\r\n")
+}
+
+/// Build a native CRLF `.cmd` script using only `%SystemRoot%\System32\netsh.exe` (never PowerShell).
+pub fn build_firewall_cmd_script(
+    profile: &ServerProfile,
+    exe_path: Option<&Path>,
+    log_path: &Path,
+) -> String {
+    let rule_name = rule_name_for_profile(profile);
+    let legacy_rule = legacy_rule_name_for_profile(profile);
+    let ports = profile.firewall_ports_spec();
+    let log_s = log_path.to_string_lossy();
+
+    let mut lines = vec![
+        "@echo off".to_string(),
+        "setlocal".to_string(),
+        "set \"NETSH=%SystemRoot%\\System32\\netsh.exe\"".to_string(),
+        format!("type nul > \"{}\"", log_s),
+    ];
+
+    if let Some(exe) = exe_path {
+        let exe_s = exe.to_string_lossy();
+        lines.push(format!(
+            "\"%NETSH%\" advfirewall firewall delete rule name=all program=\"{}\" >> \"{}\" 2>&1",
+            exe_s, log_s
+        ));
+        lines.push(format!(
+            "\"%NETSH%\" advfirewall firewall delete rule name=\"{}\" >> \"{}\" 2>&1",
+            APP_INBOUND_RULE_NAME, log_s
+        ));
+        lines.push(format!(
+            "\"%NETSH%\" advfirewall firewall delete rule name=\"{}\" >> \"{}\" 2>&1",
+            LEGACY_APP_INBOUND_RULE_NAME, log_s
+        ));
+        lines.push(format!(
+            "\"%NETSH%\" advfirewall firewall add rule name=\"{}\" dir=in action=allow program=\"{}\" enable=yes profile=any remoteip=any edge=yes >> \"{}\" 2>&1",
+            APP_INBOUND_RULE_NAME, exe_s, log_s
         ));
     }
 
-    script.push_str(&format!(
-        r#"Get-NetFirewallRule -DisplayName '{rule_name}' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-try {{
-    New-NetFirewallRule -DisplayName '{rule_name}' -Direction Inbound -Action Allow -Protocol TCP -LocalPort {ps_ports} -Profile Any -RemoteAddress Any -Enabled True | Out-Null
-}} catch {{
-    & netsh advfirewall firewall delete rule name="{rule_name}" | Out-Null
-    & netsh advfirewall firewall add rule name="{rule_name}" dir=in action=allow protocol=TCP localport={netsh_ports} remoteip=any profile=any enable=yes | Out-Null
-}}
-"#,
-        rule_name = rule_name,
-        ps_ports = ps_ports,
-        netsh_ports = netsh_ports
+    lines.push(format!(
+        "\"%NETSH%\" advfirewall firewall delete rule name=\"{}\" >> \"{}\" 2>&1",
+        rule_name, log_s
     ));
+    if legacy_rule != rule_name {
+        lines.push(format!(
+            "\"%NETSH%\" advfirewall firewall delete rule name=\"{}\" >> \"{}\" 2>&1",
+            legacy_rule, log_s
+        ));
+    }
+    lines.push(format!(
+        "\"%NETSH%\" advfirewall firewall add rule name=\"{}\" dir=in action=allow protocol=TCP localport={} enable=yes profile=any remoteip=any edge=yes >> \"{}\" 2>&1",
+        rule_name, ports, log_s
+    ));
+    lines.push("set \"RC=%ERRORLEVEL%\"".to_string());
+    lines.push("exit /b %RC%".to_string());
 
+    let mut script = lines.join("\r\n");
+    script.push_str("\r\n");
     script
 }
 
-pub fn build_firewall_delete_powershell(profile: &ServerProfile) -> String {
-    let rule_name = ps_escape_single(&rule_name_for_profile(profile));
-    format!(
-        "Get-NetFirewallRule -DisplayName '{rule_name}' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue\n",
-        rule_name = rule_name
-    )
+pub fn build_firewall_delete_cmd_script(profile: &ServerProfile, log_path: &Path) -> String {
+    let rule_name = rule_name_for_profile(profile);
+    let legacy_rule = legacy_rule_name_for_profile(profile);
+    let log_s = log_path.to_string_lossy();
+    let mut lines = vec![
+        "@echo off".to_string(),
+        "setlocal".to_string(),
+        "set \"NETSH=%SystemRoot%\\System32\\netsh.exe\"".to_string(),
+        format!("type nul > \"{}\"", log_s),
+        format!(
+            "\"%NETSH%\" advfirewall firewall delete rule name=\"{}\" >> \"{}\" 2>&1",
+            rule_name, log_s
+        ),
+    ];
+    if legacy_rule != rule_name {
+        lines.push(format!(
+            "\"%NETSH%\" advfirewall firewall delete rule name=\"{}\" >> \"{}\" 2>&1",
+            legacy_rule, log_s
+        ));
+    }
+    lines.push("exit /b 0".to_string());
+    let mut script = lines.join("\r\n");
+    script.push_str("\r\n");
+    script
 }
 
-#[cfg(windows)]
-fn run_hidden_powershell(script: &str) -> std::io::Result<std::process::Output> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
+/// Parse output of `netsh advfirewall firewall show rule name=all dir=in verbose`.
+/// Supports English and Indonesian/common Windows labels.
+pub fn parse_netsh_rules(output: &str) -> Vec<ParsedFirewallRule> {
+    let mut rules = Vec::new();
+    let mut cur: Option<ParsedFirewallRule> = None;
 
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    let encoded = encode_powershell_utf16le_base64(script);
-    Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-EncodedCommand",
-            &encoded,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            if let Some(r) = cur.take() {
+                if !r.name.is_empty() {
+                    rules.push(r);
+                }
+            }
+            continue;
+        }
+        // Skip dashed separator lines
+        if line.chars().all(|c| c == '-' || c == '=' || c == ' ') {
+            continue;
+        }
+        let Some((key_raw, val_raw)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key_raw.trim().to_ascii_lowercase();
+        let val = val_raw.trim();
+
+        let is_header_key = matches!(
+            key.as_str(),
+            "rule name" | "nama aturan" | "regelnname" | "nom de la règle"
+        );
+        if is_header_key {
+            if let Some(prev) = cur.take() {
+                if !prev.name.is_empty() {
+                    rules.push(prev);
+                }
+            }
+            let mut r = ParsedFirewallRule::default();
+            r.name = val.to_string();
+            cur = Some(r);
+            continue;
+        }
+
+        let Some(ref mut r) = cur else {
+            continue;
+        };
+        let val_lower = val.to_ascii_lowercase();
+        match key.as_str() {
+            "enabled" | "diaktifkan" | "aktif" => {
+                r.enabled = matches!(val_lower.as_str(), "yes" | "ya" | "true" | "aktif" | "ja" | "oui");
+            }
+            "direction" | "arah" => {
+                r.direction_in = matches!(val_lower.as_str(), "in" | "masuk" | "inbound" | "eingehend" | "entrant");
+            }
+            "action" | "tindakan" => {
+                r.action_allow = val_lower.contains("allow") || val_lower.contains("izinkan") || val_lower.contains("zulassen");
+                r.action_block = val_lower.contains("block") || val_lower.contains("blokir") || val_lower.contains("blockieren");
+            }
+            "protocol" | "protokol" => {
+                r.protocol = val.to_string();
+            }
+            "localport" | "local port" | "port lokal" => {
+                r.local_port = val.to_string();
+            }
+            "remoteip" | "remote ip" | "ip jarak jauh" => {
+                r.remote_ip = val.to_string();
+            }
+            "program" => {
+                r.program = val.to_string();
+            }
+            "profiles" | "profil" => {
+                r.profiles = val.to_string();
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(r) = cur.take() {
+        if !r.name.is_empty() {
+            rules.push(r);
+        }
+    }
+
+    rules
 }
 
-/// Locale-independent Windows 11 firewall rule inspection via PowerShell with netsh fallback.
-#[cfg(windows)]
-pub fn check_profile_firewall_rule(profile: &ServerProfile) -> FirewallRuleStatus {
-    let rule_name = ps_escape_single(&rule_name_for_profile(profile));
-    let ps = format!(
-        r#"$r = Get-NetFirewallRule -DisplayName '{rule_name}' -Enabled True -ErrorAction SilentlyContinue | Where-Object {{ $_.Action -eq 'Allow' -and $_.Direction -eq 'Inbound' }} | Select-Object -First 1
-if (-not $r) {{ Write-Output 'MISSING'; exit 0 }}
-$addr = ($r | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue).RemoteAddress
-if ($addr -and ($addr -contains 'Any' -or $addr -eq 'Any' -or $addr -eq '*')) {{
-    Write-Output 'ANY'
-}} else {{
-    Write-Output 'RESTRICTED'
-}}"#,
-        rule_name = rule_name
-    );
+/// Check whether a `netsh` LocalPort field matches `port` (supports Any, *, single, comma list, and ranges).
+pub fn port_spec_matches(spec: &str, port: u16) -> bool {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    for token in trimmed.split(',') {
+        let t = token.trim().to_ascii_lowercase();
+        if t == "any" || t == "semua" || t == "*" {
+            return true;
+        }
+        if let Some((start_s, end_s)) = t.split_once('-') {
+            if let (Ok(start), Ok(end)) = (start_s.trim().parse::<u16>(), end_s.trim().parse::<u16>())
+            {
+                let lo = start.min(end);
+                let hi = start.max(end);
+                if (lo..=hi).contains(&port) {
+                    return true;
+                }
+            }
+        } else if let Ok(single) = t.parse::<u16>() {
+            if single == port {
+                return true;
+            }
+        }
+    }
+    false
+}
 
-    if let Ok(out) = run_hidden_powershell(&ps) {
-        if out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_ascii_uppercase();
-            if stdout.contains("ANY") {
-                return FirewallRuleStatus::ConfiguredAnyIp;
-            } else if stdout.contains("RESTRICTED") {
-                return FirewallRuleStatus::ConfiguredRestricted;
-            } else if stdout.contains("MISSING") {
-                return FirewallRuleStatus::Missing;
+/// Check whether a `netsh` RemoteIP field allows cross-gateway traffic (`Any`, not `LocalSubnet`).
+pub fn remote_ip_is_any(remote_ip: &str) -> bool {
+    for token in remote_ip.split(',') {
+        let t = token.trim().to_ascii_lowercase();
+        if matches!(
+            t.as_str(),
+            "any" | "semua" | "*" | "0.0.0.0-255.255.255.255" | "0.0.0.0/0" | "::/0"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn protocol_matches_tcp(protocol: &str) -> bool {
+    let p = protocol.trim().to_ascii_lowercase();
+    p == "tcp" || p == "any" || p == "semua" || p == "*" || p == "6"
+}
+
+fn paths_eq_win(a: &str, b: &str) -> bool {
+    let na = a.trim().trim_matches('"').replace('/', "\\").to_ascii_lowercase();
+    let nb = b.trim().trim_matches('"').replace('/', "\\").to_ascii_lowercase();
+    !na.is_empty() && !nb.is_empty() && na == nb
+}
+
+/// Evaluate parsed `netsh` inbound rules against a ProtoDeck profile and executable path.
+pub fn evaluate_profile_firewall(
+    rules: &[ParsedFirewallRule],
+    rule_name: &str,
+    port: u16,
+    exe_path: Option<&Path>,
+) -> FirewallEval {
+    let exe_str = exe_path.map(|p| p.to_string_lossy().to_string());
+    // Pre-scan ALL rules first so an inbound Block rule later in the list is never missed.
+    let has_blocking_app_rule = rules.iter().any(|r| {
+        if !r.enabled || !r.direction_in || !r.action_block {
+            return false;
+        }
+        let matches_exe = exe_str
+            .as_deref()
+            .map(|e| paths_eq_win(&r.program, e))
+            .unwrap_or(false);
+        let matches_port = protocol_matches_tcp(&r.protocol)
+            && port_spec_matches(&r.local_port, port)
+            && !r.local_port.eq_ignore_ascii_case("any")
+            && r.local_port.trim() != "*";
+        matches_exe || matches_port
+    });
+    let mut found_restricted: Option<String> = None;
+
+    for r in rules {
+        if !r.enabled || !r.direction_in || !r.action_allow {
+            continue;
+        }
+
+        let matches_exe = exe_str
+            .as_deref()
+            .map(|e| paths_eq_win(&r.program, e))
+            .unwrap_or(false);
+        let matches_port = protocol_matches_tcp(&r.protocol) && port_spec_matches(&r.local_port, port);
+        let matches_name = r.name.eq_ignore_ascii_case(rule_name);
+
+        // 1. Allow rule matching rule name OR TCP port (even if created manually with a custom name)
+        if matches_name || matches_port {
+            let is_port_specific = !r.local_port.trim().is_empty()
+                && !r.local_port.eq_ignore_ascii_case("any")
+                && r.local_port.trim() != "*";
+            if matches_name || is_port_specific || matches_exe {
+                let summary = format!(
+                    "Rule '{}' (Port: {}, RemoteIP: {})",
+                    r.name, r.local_port, r.remote_ip
+                );
+                if remote_ip_is_any(&r.remote_ip) {
+                    return FirewallEval {
+                        status: FirewallRuleStatus::ConfiguredAnyIp,
+                        has_blocking_app_rule,
+                        matched_rule_summary: Some(summary),
+                    };
+                } else if found_restricted.is_none() {
+                    found_restricted = Some(summary);
+                }
+            }
+        }
+
+        // 2. Allow rule specifically targeting exe_path (protocol Any/TCP, local port Any/matching)
+        if matches_exe && protocol_matches_tcp(&r.protocol) && port_spec_matches(&r.local_port, port)
+        {
+            let summary = format!(
+                "App rule '{}' (RemoteIP: {})",
+                r.name, r.remote_ip
+            );
+            if remote_ip_is_any(&r.remote_ip) {
+                return FirewallEval {
+                    status: FirewallRuleStatus::ConfiguredAnyIp,
+                    has_blocking_app_rule,
+                    matched_rule_summary: Some(summary),
+                };
+            } else if found_restricted.is_none() {
+                found_restricted = Some(summary);
             }
         }
     }
 
-    // Fallback to netsh if PowerShell cmdlet isn't accessible
+    if let Some(summary) = found_restricted {
+        FirewallEval {
+            status: FirewallRuleStatus::ConfiguredRestricted,
+            has_blocking_app_rule,
+            matched_rule_summary: Some(summary),
+        }
+    } else {
+        FirewallEval {
+            status: FirewallRuleStatus::Missing,
+            has_blocking_app_rule,
+            matched_rule_summary: None,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn run_netsh_show_all_inbound() -> std::io::Result<String> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
     const CREATE_NO_WINDOW: u32 = 0x08000000;
-    let output = Command::new("netsh")
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let netsh_path = format!(r"{}\System32\netsh.exe", sys_root.trim_end_matches('\\'));
+    let out = Command::new(netsh_path)
         .args([
             "advfirewall",
             "firewall",
             "show",
             "rule",
-            &format!("name={}", rule_name_for_profile(profile)),
+            "name=all",
+            "dir=in",
+            "verbose",
         ])
         .creation_flags(CREATE_NO_WINDOW)
-        .output();
+        .output()?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
 
-    match output {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            if !out.status.success() || stdout.contains("No rules match") {
-                return FirewallRuleStatus::Missing;
-            }
-            let lower = stdout.to_ascii_lowercase();
-            if lower.contains("any") {
-                FirewallRuleStatus::ConfiguredAnyIp
-            } else {
-                FirewallRuleStatus::ConfiguredRestricted
-            }
+#[cfg(windows)]
+pub fn inspect_profile_firewall(profile: &ServerProfile) -> FirewallEval {
+    match run_netsh_show_all_inbound() {
+        Ok(stdout) => {
+            let rules = parse_netsh_rules(&stdout);
+            let exe = std::env::current_exe().ok();
+            let rule_name = rule_name_for_profile(profile);
+            evaluate_profile_firewall(&rules, &rule_name, profile.port, exe.as_deref())
         }
-        Err(e) => FirewallRuleStatus::Error(e.to_string()),
+        Err(e) => FirewallEval {
+            status: FirewallRuleStatus::Error(e.to_string()),
+            has_blocking_app_rule: false,
+            matched_rule_summary: None,
+        },
     }
 }
 
 #[cfg(not(windows))]
-pub fn check_profile_firewall_rule(_profile: &ServerProfile) -> FirewallRuleStatus {
-    FirewallRuleStatus::NonWindowsPlatform
+pub fn inspect_profile_firewall(_profile: &ServerProfile) -> FirewallEval {
+    FirewallEval {
+        status: FirewallRuleStatus::NonWindowsPlatform,
+        has_blocking_app_rule: false,
+        matched_rule_summary: None,
+    }
 }
 
-/// Checks if Windows Defender Firewall has any enabled Inbound **Block** rule targeting this executable.
+pub fn check_profile_firewall_rule(profile: &ServerProfile) -> FirewallRuleStatus {
+    inspect_profile_firewall(profile).status
+}
+
 #[cfg(windows)]
 pub fn has_blocking_app_firewall_rule() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    let exe_str = ps_escape_single(&exe.to_string_lossy());
-    let ps = format!(
-        r#"$exe = '{exe_str}'
-$hit = Get-NetFirewallRule -Direction Inbound -Action Block -Enabled True -ErrorAction SilentlyContinue | Where-Object {{
-    ($_ | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue).Program -ieq $exe
-}} | Select-Object -First 1
-if ($hit) {{ Write-Output 'BLOCKED' }} else {{ Write-Output 'CLEAR' }}"#,
-        exe_str = exe_str
-    );
-    match run_hidden_powershell(&ps) {
-        Ok(out) if out.status.success() => {
-            String::from_utf8_lossy(&out.stdout).trim().contains("BLOCKED")
-        }
-        _ => false,
-    }
+    let Ok(stdout) = run_netsh_show_all_inbound() else {
+        return false;
+    };
+    let rules = parse_netsh_rules(&stdout);
+    let exe_s = exe.to_string_lossy();
+    rules
+        .iter()
+        .any(|r| r.enabled && r.direction_in && r.action_block && paths_eq_win(&r.program, &exe_s))
 }
 
 #[cfg(not(windows))]
@@ -265,39 +515,23 @@ pub fn has_blocking_app_firewall_rule() -> bool {
     false
 }
 
-/// Returns `(InterfaceAlias, NetworkCategory)` pairs on Windows 11 (e.g. `("Wi-Fi", "Public")`).
-#[cfg(windows)]
-pub fn get_windows_network_profiles() -> Vec<(String, String)> {
-    let ps = r#"Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object { "$($_.InterfaceAlias)|$($_.NetworkCategory)" }"#;
-    let Ok(out) = run_hidden_powershell(ps) else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| {
-            let (alias, cat) = line.trim().split_once('|')?;
-            Some((alias.trim().to_string(), cat.trim().to_string()))
-        })
-        .collect()
-}
-
-#[cfg(not(windows))]
+/// Placeholder kept fast/safe without spawning PowerShell (returns empty on office/restricted hosts).
 pub fn get_windows_network_profiles() -> Vec<(String, String)> {
     Vec::new()
 }
 
-/// Triggers minimal UAC elevation via `ShellExecuteExW("runas")` running encoded PowerShell,
-/// waiting synchronously for the elevated helper to finish so UI status refreshes accurately.
+/// Applies native `netsh.exe` cross-gateway rules via COM-initialized `ShellExecuteExW("runas")`
+/// running a temporary `.cmd` script (zero PowerShell dependency).
 #[cfg(windows)]
 pub fn apply_cross_gateway_firewall_rule(profile: &ServerProfile) -> Result<String> {
     let exe_path = std::env::current_exe().ok();
-    let script = build_firewall_apply_powershell(profile, exe_path.as_deref());
-    run_elevated_powershell(&script)?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let script_path = std::env::temp_dir().join(format!("protodeck_fw_{}.cmd", id));
+    let log_path = std::env::temp_dir().join(format!("protodeck_fw_{}.log", id));
+    let script = build_firewall_cmd_script(profile, exe_path.as_deref(), &log_path);
+    run_elevated_cmd_script(&script_path, &log_path, &script)?;
     Ok(format!(
-        "Aturan Firewall berhasil diterapkan untuk TCP {} (remoteip=any, termasuk app allow & hapus block rule).",
+        "Aturan Firewall netsh berhasil diterapkan untuk TCP {} (remoteip=any, profile=any, edge=yes).",
         profile.firewall_ports_spec()
     ))
 }
@@ -313,8 +547,11 @@ pub fn apply_cross_gateway_firewall_rule(profile: &ServerProfile) -> Result<Stri
 
 #[cfg(windows)]
 pub fn remove_profile_firewall_rule(profile: &ServerProfile) -> Result<String> {
-    let script = build_firewall_delete_powershell(profile);
-    run_elevated_powershell(&script)?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let script_path = std::env::temp_dir().join(format!("protodeck_fw_del_{}.cmd", id));
+    let log_path = std::env::temp_dir().join(format!("protodeck_fw_del_{}.log", id));
+    let script = build_firewall_delete_cmd_script(profile, &log_path);
+    run_elevated_cmd_script(&script_path, &log_path, &script)?;
     Ok(format!(
         "Aturan Firewall '{}' berhasil dihapus.",
         rule_name_for_profile(profile)
@@ -330,13 +567,15 @@ pub fn remove_profile_firewall_rule(profile: &ServerProfile) -> Result<String> {
 }
 
 #[cfg(windows)]
-fn run_elevated_powershell(script: &str) -> Result<()> {
+fn run_elevated_cmd_script(script_path: &Path, log_path: &Path, script: &str) -> Result<()> {
     use std::ffi::OsStr;
+    use std::fs;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, WaitForSingleObject,
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
     };
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
     };
@@ -346,13 +585,23 @@ fn run_elevated_powershell(script: &str) -> Result<()> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
     }
 
-    let encoded = encode_powershell_utf16le_base64(script);
+    fs::write(script_path, script.as_bytes())?;
+
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let cmd_exe = format!(r"{}\System32\cmd.exe", sys_root.trim_end_matches('\\'));
+    let params_str = format!("/C \"{}\"", script_path.to_string_lossy());
+
     let verb = to_wide("runas");
-    let file = to_wide("powershell.exe");
-    let params = to_wide(&format!(
-        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand {}",
-        encoded
-    ));
+    let file = to_wide(&cmd_exe);
+    let params = to_wide(&params_str);
+
+    // Initialize COM on worker thread so ShellExecuteExW("runas") works reliably on Windows 11.
+    let hr = unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
 
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -365,23 +614,54 @@ fn run_elevated_powershell(script: &str) -> Result<()> {
     let ok = unsafe { ShellExecuteExW(&mut info) };
     if ok == 0 {
         let err = std::io::Error::last_os_error();
+        if hr >= 0 {
+            unsafe { CoUninitialize() };
+        }
+        let _ = fs::remove_file(script_path);
+        let _ = fs::remove_file(log_path);
         anyhow::bail!("UAC dibatalkan atau gagal diluncurkan ({})", err);
     }
 
+    let mut exit_code: u32 = 1;
+    let mut wait_res: u32 = 0;
+    let mut got_code: i32 = 1;
     if !info.hProcess.is_null() {
-        let wait_res = unsafe { WaitForSingleObject(info.hProcess, 60_000) };
-        let mut exit_code: u32 = 1;
-        let got_code = unsafe { GetExitCodeProcess(info.hProcess, &mut exit_code) };
+        wait_res = unsafe { WaitForSingleObject(info.hProcess, 60_000) };
+        got_code = unsafe { GetExitCodeProcess(info.hProcess, &mut exit_code) };
         unsafe {
             CloseHandle(info.hProcess);
         }
-        // WAIT_OBJECT_0 == 0
-        if wait_res != 0 {
-            anyhow::bail!("Timeout menunggu perintah Firewall (kode wait {})", wait_res);
-        }
-        if got_code == 0 || exit_code != 0 {
-            anyhow::bail!("Perintah Firewall selesai dengan exit code {}", exit_code);
-        }
+    } else {
+        exit_code = 0;
+    }
+
+    if hr >= 0 {
+        unsafe { CoUninitialize() };
+    }
+
+    let log_excerpt = fs::read_to_string(log_path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(6)
+        .collect::<Vec<_>>()
+        .join(" | ");
+
+    let _ = fs::remove_file(script_path);
+    let _ = fs::remove_file(log_path);
+
+    // WAIT_OBJECT_0 == 0
+    if wait_res != 0 {
+        anyhow::bail!("Timeout menunggu perintah netsh (kode wait {})", wait_res);
+    }
+    if got_code == 0 || exit_code != 0 {
+        let detail = if log_excerpt.is_empty() {
+            "tidak ada output error".to_string()
+        } else {
+            log_excerpt
+        };
+        anyhow::bail!("Perintah netsh gagal (exit {}): {}", exit_code, detail);
     }
 
     Ok(())

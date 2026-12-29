@@ -237,6 +237,14 @@ async fn handle_webdav_request(
                 .await;
             }
         }
+        let query = req.uri().query().unwrap_or("");
+        if *req.method() == Method::GET && query.split('&').any(|q| q == "json" || q.starts_with("json=")) {
+            if let Ok(meta) = vfs.metadata(&vpath) {
+                if meta.is_dir {
+                    return render_json_listing(&vpath, &vfs);
+                }
+            }
+        }
         if *req.method() == Method::GET && html_client {
             // Serve HTML UI only for directories (let files stream normally)
             if let Ok(meta) = vfs.metadata(&vpath) {
@@ -302,8 +310,8 @@ fn authenticate_webdav(
     html_client: bool,
 ) -> Result<UserAccount, Response> {
     match state.ctx.profile.webdav_auth_mode {
-        WebDavAuthMode::PrefixNoAuth => {
-            // Use first allowed user (or first enabled user) as VFS identity
+        WebDavAuthMode::NoAuth | WebDavAuthMode::PrefixNoAuth => {
+            // Use first allowed user (or first enabled user) as VFS identity — Chroot/ACL still enforced.
             let user = state
                 .ctx
                 .users
@@ -516,6 +524,53 @@ fn encode_url_path(prefix: &str, vpath: &str) -> String {
     }
 }
 
+fn render_json_listing(vpath: &str, vfs: &VirtualFileSystem) -> Response {
+    let entries = match vfs.list_dir(vpath) {
+        Ok(e) => e,
+        Err(err) => return (StatusCode::FORBIDDEN, err.to_string()).into_response(),
+    };
+    let perm = if vpath == "/" {
+        None
+    } else {
+        vfs.resolve(vpath).ok().and_then(|r| match r {
+            ResolvedPath::VirtualRoot => None,
+            ResolvedPath::Host { mount, .. } => Some(mount.permission),
+        })
+    };
+    let can_upload = matches!(
+        perm,
+        Some(crate::config::models::MountPermission::UploadOnly)
+            | Some(crate::config::models::MountPermission::ReadWrite)
+    );
+    let can_delete = matches!(perm, Some(crate::config::models::MountPermission::ReadWrite));
+
+    let items: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "name": e.name,
+                "path": e.virtual_path,
+                "is_dir": e.is_dir,
+                "size": e.size,
+                "permission": e.permission.label(),
+            })
+        })
+        .collect();
+
+    let payload = serde_json::json!({
+        "path": vpath,
+        "can_upload": can_upload,
+        "can_delete": can_delete,
+        "entries": items,
+    });
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+        payload.to_string(),
+    )
+        .into_response()
+}
+
 fn render_browser_ui(
     profile_name: &str,
     prefix: &str,
@@ -528,17 +583,41 @@ fn render_browser_ui(
         Err(err) => return (StatusCode::FORBIDDEN, err.to_string()).into_response(),
     };
 
-    let can_upload = vpath != "/"
-        && vfs
-            .resolve(vpath)
-            .map(|r| match r {
-                ResolvedPath::VirtualRoot => false,
-                ResolvedPath::Host { mount, .. } => {
-                    mount.permission != crate::config::models::MountPermission::ReadOnly
-                }
-            })
-            .unwrap_or(false);
+    let dir_perm = if vpath == "/" {
+        None
+    } else {
+        vfs.resolve(vpath).ok().and_then(|r| match r {
+            ResolvedPath::VirtualRoot => None,
+            ResolvedPath::Host { mount, .. } => Some(mount.permission),
+        })
+    };
 
+    let can_upload = matches!(
+        dir_perm,
+        Some(crate::config::models::MountPermission::UploadOnly)
+            | Some(crate::config::models::MountPermission::ReadWrite)
+    );
+    let can_write = matches!(
+        dir_perm,
+        Some(crate::config::models::MountPermission::ReadWrite)
+    );
+
+    // Build interactive breadcrumbs
+    let home_href = encode_url_path(prefix, "/");
+    let mut breadcrumbs = format!("<a href=\"{}\">Home</a>", home_href);
+    let mut acc = String::new();
+    for seg in vpath.split('/').filter(|s| !s.is_empty()) {
+        acc.push('/');
+        acc.push_str(seg);
+        let href = encode_url_path(prefix, &acc);
+        breadcrumbs.push_str(&format!(
+            " <span class=\"sep\">/</span> <a href=\"{}\">{}</a>",
+            href,
+            html_escape(seg)
+        ));
+    }
+
+    // Build file/folder rows with safe data-* attributes
     let mut rows = String::new();
     if vpath != "/" {
         let parent = vpath
@@ -547,7 +626,7 @@ fn render_browser_ui(
             .unwrap_or("/");
         let parent_href = encode_url_path(prefix, parent);
         rows.push_str(&format!(
-            "<tr><td><a href=\"{}\">📁 .. (Parent)</a></td><td>-</td><td>DIR</td></tr>",
+            "<tr class=\"parent-row\"><td><a class=\"item-link\" href=\"{}\">📁 ..</a></td><td>-</td><td>-</td><td></td></tr>",
             parent_href
         ));
     }
@@ -561,55 +640,75 @@ fn render_browser_ui(
             format_size(entry.size)
         };
         let escaped_name = html_escape(&entry.name);
-        let link_html = if entry.is_dir {
-            format!("<a href=\"{href}\">{icon} {name}</a>", href = href, icon = icon, name = escaped_name)
+        let name_lower = html_escape(&entry.name.to_ascii_lowercase());
+        let is_dir_flag = if entry.is_dir { "1" } else { "0" };
+
+        let mut actions = String::new();
+        if !entry.is_dir {
+            actions.push_str(&format!(
+                "<a class=\"act\" href=\"{}\" download title=\"Unduh\">Unduh</a>",
+                href
+            ));
+        }
+        if can_write {
+            actions.push_str(&format!(
+                "<button type=\"button\" class=\"act btn-rename\" data-href=\"{}\" data-name=\"{}\">Ubah Nama</button>",
+                href, escaped_name
+            ));
+            actions.push_str(&format!(
+                "<button type=\"button\" class=\"act act-del btn-del\" data-href=\"{}\" data-name=\"{}\">Hapus</button>",
+                href, escaped_name
+            ));
+        }
+
+        let name_cell = if entry.is_dir {
+            format!(
+                "<a class=\"item-link\" href=\"{href}\">{icon} {name}</a>",
+                href = href,
+                icon = icon,
+                name = escaped_name
+            )
         } else {
             format!(
-                "<a href=\"{href}\" download>{icon} {name}</a>",
+                "<a class=\"item-link\" href=\"{href}\" target=\"_blank\" rel=\"noopener\">{icon} {name}</a>",
                 href = href,
                 icon = icon,
                 name = escaped_name
             )
         };
+
         rows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
-            link_html,
-            size_str,
-            entry.permission.label()
+            "<tr class=\"item-row\" data-name=\"{nl}\" data-size=\"{sz}\" data-dir=\"{df}\"><td>{nc}</td><td class=\"mono\">{ss}</td><td class=\"muted\">{perm}</td><td class=\"acts\">{acts}</td></tr>",
+            nl = name_lower,
+            sz = entry.size,
+            df = is_dir_flag,
+            nc = name_cell,
+            ss = size_str,
+            perm = entry.permission.label(),
+            acts = actions
         ));
     }
 
     let base_href = encode_url_path(prefix, vpath);
-    let upload_url = format!("{}?action=upload", base_href);
-    let mkdir_url = format!("{}?action=mkdir", base_href);
-    let upload_section = if can_upload {
+    let json_href = format!("{}?json", base_href);
+    let upload_toolbar = if can_upload {
         format!(
             r#"
-        <div class="upload-box" id="dropzone">
-            <form id="uploadForm" action="{upload_url}" method="post" enctype="multipart/form-data">
-                <p style="margin-top:0;"><strong>Drag &amp; Drop file ke sini</strong> atau pilih file dari HP / Komputer</p>
-                <input type="file" name="file" id="fileInput" multiple required>
-                <button type="submit" id="uploadBtn">Upload Sekarang</button>
-            </form>
-            <div id="progressWrap" style="display:none; margin-top:12px;">
-                <div style="background:#0f172a; border-radius:99px; overflow:hidden; height:10px;">
-                    <div id="progressBar" style="background:#38bdf8; width:0%; height:100%; transition:width 0.1s;"></div>
-                </div>
-                <div id="status" style="margin-top:6px; font-size:13px; color:#7dd3fc;"></div>
+        <div class="upload-box" id="dropzone" data-base="{base_href}">
+            <div class="drop-title"><strong>Drag &amp; Drop file ke sini</strong> atau pilih file (Streaming PUT seperti Dufs — tanpa batas 2 MB)</div>
+            <div class="drop-controls">
+                <input type="file" id="fileInput" multiple style="display:none;">
+                <button type="button" id="pickBtn" class="btn-primary">Pilih &amp; Upload File</button>
+                <button type="button" id="mkdirBtn" class="btn-sec">+ Folder Baru</button>
+                <button type="button" id="cancelUploadBtn" class="btn-del" style="display:none;">Batal</button>
             </div>
-        </div>
-        <div class="mkdir-box">
-            <form action="{mkdir_url}" method="post" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
-                <input type="text" name="name" placeholder="Nama folder baru..." required style="flex:1; min-width:180px; background:#0f172a; border:1px solid #334155; color:#e2e8f0; padding:8px 10px; border-radius:6px;">
-                <button type="submit" style="margin-top:0;">+ Buat Folder</button>
-            </form>
+            <div id="queueList"></div>
         </div>
         "#,
-            upload_url = upload_url,
-            mkdir_url = mkdir_url
+            base_href = base_href
         )
     } else {
-        r#"<div class="notice">Pilih folder virtual (misal <code>/inbox</code>) atau folder dengan izin Write/Upload untuk mengunggah file atau membuat folder.</div>"#.to_string()
+        r#"<div class="notice">Pilih folder virtual (misal <code>/inbox</code>) yang memiliki izin <strong>Read-Write</strong> atau <strong>Upload-Only</strong> untuk upload &amp; buat folder.</div>"#.to_string()
     };
 
     let html = format!(
@@ -620,93 +719,267 @@ fn render_browser_ui(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ProtoDeck — {title}</title>
 <style>
-  body {{ font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 16px; }}
-  .wrap {{ max-width: 900px; margin: 0 auto; }}
-  .hdr {{ display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #334155; padding-bottom: 12px; margin-bottom: 16px; gap: 12px; flex-wrap: wrap; }}
-  .badge {{ background: #1e293b; border: 1px solid #38bdf8; color: #38bdf8; padding: 4px 10px; border-radius: 99px; font-size: 12px; }}
-  .upload-box {{ border: 2px dashed #38bdf8; background: #1e293b; border-radius: 10px; padding: 18px; text-align: center; margin-bottom: 12px; }}
+  :root {{ --bg:#0f172a; --panel:#1e293b; --line:#334155; --txt:#e2e8f0; --muted:#94a3b8; --cyan:#38bdf8; --green:#22c55e; --red:#ef4444; }}
+  * {{ box-sizing: border-box; }}
+  body {{ font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--txt); margin: 0; padding: 14px; }}
+  .wrap {{ max-width: 1020px; margin: 0 auto; }}
+  .hdr {{ display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; border-bottom: 1px solid var(--line); padding-bottom: 12px; margin-bottom: 14px; }}
+  .brand {{ display: flex; align-items: center; gap: 10px; }}
+  .brand svg {{ width: 34px; height: 34px; flex-shrink: 0; }}
+  .crumbs {{ font-size: 13.5px; color: var(--muted); margin-top: 3px; word-break: break-word; }}
+  .crumbs a {{ color: var(--cyan); text-decoration: none; }}
+  .crumbs .sep {{ margin: 0 4px; color: #64748b; }}
+  .badge {{ background: var(--panel); border: 1px solid var(--cyan); color: var(--cyan); padding: 4px 10px; border-radius: 99px; font-size: 12px; white-space: nowrap; }}
+  .tools {{ display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; align-items: center; }}
+  .tools input, .tools select {{ background: var(--panel); border: 1px solid var(--line); color: var(--txt); padding: 8px 10px; border-radius: 7px; font-size: 13.5px; }}
+  .tools input {{ flex: 1; min-width: 180px; }}
+  .upload-box {{ border: 2px dashed var(--cyan); background: rgba(30,41,59,0.85); border-radius: 10px; padding: 14px; margin-bottom: 14px; }}
   .upload-box.drag {{ background: #0c4a6e; }}
-  .mkdir-box {{ background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 12px; margin-bottom: 16px; }}
-  .notice {{ background: #1e293b; border-left: 4px solid #f59e0b; padding: 12px; border-radius: 6px; margin-bottom: 16px; font-size: 14px; }}
-  button {{ background: #0284c7; color: #fff; border: none; padding: 8px 16px; border-radius: 6px; cursor: pointer; font-weight: 600; margin-top: 8px; }}
-  button:hover {{ background: #0369a1; }}
-  button:disabled {{ opacity: 0.6; cursor: wait; }}
-  table {{ width: 100%; border-collapse: collapse; background: #1e293b; border-radius: 8px; overflow: hidden; }}
-  th, td {{ text-align: left; padding: 10px 14px; border-bottom: 1px solid #334155; word-break: break-word; }}
-  th {{ background: #0f172a; color: #94a3b8; font-size: 13px; }}
-  a {{ color: #38bdf8; text-decoration: none; }}
-  a:hover {{ text-decoration: underline; }}
+  .drop-title {{ font-size: 13.5px; margin-bottom: 10px; color: #cbd5e1; }}
+  .drop-controls {{ display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }}
+  button, a.act {{ font-family: inherit; cursor: pointer; border-radius: 6px; font-size: 12.5px; font-weight: 600; text-decoration: none; display: inline-flex; align-items: center; padding: 7px 12px; border: 1px solid transparent; }}
+  .btn-primary {{ background: #0284c7; color: #fff; }}
+  .btn-primary:hover {{ background: #0369a1; }}
+  .btn-sec {{ background: var(--panel); border-color: var(--line); color: var(--txt); }}
+  .btn-sec:hover {{ border-color: var(--cyan); }}
+  .btn-del {{ background: #7f1d1d; color: #fecaca; }}
+  .notice {{ background: var(--panel); border-left: 4px solid #f59e0b; padding: 11px 14px; border-radius: 6px; margin-bottom: 14px; font-size: 13.5px; }}
+  #queueList {{ margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }}
+  .q-item {{ background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; font-size: 12.5px; }}
+  .q-bar {{ background: #0b1120; height: 7px; border-radius: 99px; overflow: hidden; margin-top: 5px; }}
+  .q-fill {{ background: var(--cyan); height: 100%; width: 0%; transition: width 0.08s; }}
+  .tbl-wrap {{ overflow-x: auto; background: var(--panel); border-radius: 10px; border: 1px solid var(--line); }}
+  table {{ width: 100%; border-collapse: collapse; min-width: 480px; }}
+  th, td {{ text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); }}
+  th {{ background: #0b1120; color: var(--muted); font-size: 12.5px; }}
+  tr:last-child td {{ border-bottom: none; }}
+  a.item-link {{ color: var(--cyan); text-decoration: none; font-weight: 500; word-break: break-word; }}
+  a.item-link:hover {{ text-decoration: underline; }}
+  .mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; white-space: nowrap; }}
+  .muted {{ color: var(--muted); font-size: 12px; white-space: nowrap; }}
+  .acts {{ text-align: right; white-space: nowrap; }}
+  .act {{ padding: 4px 8px; margin-left: 4px; background: var(--bg); border: 1px solid var(--line); color: var(--txt); font-size: 11.5px; }}
+  .act:hover {{ border-color: var(--cyan); }}
+  .act-del {{ color: #fca5a5; border-color: #7f1d1d; }}
+  .act-del:hover {{ background: #7f1d1d; color: #fff; }}
+  .foot {{ margin-top: 12px; color: var(--muted); font-size: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }}
+  .foot a {{ color: var(--cyan); text-decoration: none; }}
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="hdr">
-    <div>
-      <h2 style="margin:0;">ProtoDeck Web Upload</h2>
-      <div style="color:#94a3b8; font-size:13px;">Profile: {title} &bull; Path: <code>{path}</code></div>
+    <div class="brand">
+      {svg_icon}
+      <div>
+        <div style="font-size:18px; font-weight:700;">{title}</div>
+        <div class="crumbs">{breadcrumbs}</div>
+      </div>
     </div>
     <span class="badge">User: {user}</span>
   </div>
-  {upload_section}
-  <table>
-    <thead><tr><th>Nama</th><th>Ukuran</th><th>Izin</th></tr></thead>
-    <tbody>{rows}</tbody>
-  </table>
+  <div class="tools">
+    <input type="search" id="searchBox" placeholder="Cari file atau folder...">
+    <select id="sortBox">
+      <option value="name">Urut: Nama</option>
+      <option value="size">Urut: Ukuran</option>
+    </select>
+    <a class="act" href="{json_href}" target="_blank">JSON</a>
+  </div>
+  {upload_toolbar}
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>Nama</th><th>Ukuran</th><th>Izin</th><th style="text-align:right;">Aksi</th></tr></thead>
+      <tbody id="fileBody">{rows}</tbody>
+    </table>
+  </div>
+  <div class="foot">
+    <span>ProtoDeck Dufs-Style WebDAV File Manager</span>
+    <span id="itemCount">{count} item</span>
+  </div>
 </div>
 <script>
+(() => {{
+  const baseHref = {base_href_json};
+  const bodyEl = document.getElementById('fileBody');
+  const searchEl = document.getElementById('searchBox');
+  const sortEl = document.getElementById('sortBox');
+  const countEl = document.getElementById('itemCount');
+
+  function applyFilterSort() {{
+    const q = (searchEl.value || '').trim().toLowerCase();
+    const sortBy = sortEl.value;
+    const rows = Array.from(bodyEl.querySelectorAll('tr.item-row'));
+    rows.sort((a, b) => {{
+      const da = parseInt(a.dataset.dir || '0', 10);
+      const db = parseInt(b.dataset.dir || '0', 10);
+      if (da !== db) return db - da;
+      if (sortBy === 'size') {{
+        return parseInt(b.dataset.size || '0', 10) - parseInt(a.dataset.size || '0', 10);
+      }}
+      return (a.dataset.name || '').localeCompare(b.dataset.name || '');
+    }});
+    let visible = 0;
+    for (const r of rows) {{
+      const show = !q || (r.dataset.name || '').includes(q);
+      r.style.display = show ? '' : 'none';
+      if (show) visible++;
+      bodyEl.appendChild(r);
+    }}
+    countEl.textContent = visible + ' item';
+  }}
+  searchEl.addEventListener('input', applyFilterSort);
+  sortEl.addEventListener('change', applyFilterSort);
+
+  // Per-item Rename (WebDAV MOVE) & Delete (WebDAV DELETE)
+  bodyEl.addEventListener('click', async (ev) => {{
+    const delBtn = ev.target.closest('.btn-del');
+    if (delBtn) {{
+      const href = delBtn.getAttribute('data-href');
+      const name = delBtn.getAttribute('data-name');
+      if (!confirm('Hapus "' + name + '"?')) return;
+      const resp = await fetch(href, {{ method: 'DELETE' }});
+      if (resp.ok || resp.status === 204) window.location.reload();
+      else alert('Gagal hapus (' + resp.status + ')');
+      return;
+    }}
+    const renBtn = ev.target.closest('.btn-rename');
+    if (renBtn) {{
+      const href = renBtn.getAttribute('data-href');
+      const oldName = renBtn.getAttribute('data-name');
+      const nextName = prompt('Nama baru untuk "' + oldName + '":', oldName);
+      if (!nextName || nextName.trim() === '' || nextName === oldName) return;
+      const prefixBase = baseHref.endsWith('/') ? baseHref : (baseHref + '/');
+      const dest = window.location.origin + prefixBase + encodeURIComponent(nextName.trim());
+      const resp = await fetch(href, {{
+        method: 'MOVE',
+        headers: {{ 'Destination': dest, 'Overwrite': 'T' }}
+      }});
+      if (resp.ok || resp.status === 201 || resp.status === 204) window.location.reload();
+      else alert('Gagal ubah nama (' + resp.status + ')');
+    }}
+  }});
+
+  // Dufs-style streaming PUT upload queue + MKCOL folder creation
   const dz = document.getElementById('dropzone');
   const fi = document.getElementById('fileInput');
-  const form = document.getElementById('uploadForm');
-  const btn = document.getElementById('uploadBtn');
-  const pWrap = document.getElementById('progressWrap');
-  const pBar = document.getElementById('progressBar');
-  const statusEl = document.getElementById('status');
-  if (dz && fi) {{
-    ['dragenter','dragover'].forEach(ev => dz.addEventListener(ev, e => {{ e.preventDefault(); dz.classList.add('drag'); }}));
-    ['dragleave','drop'].forEach(ev => dz.addEventListener(ev, e => {{ e.preventDefault(); dz.classList.remove('drag'); }}));
-    dz.addEventListener('drop', e => {{ fi.files = e.dataTransfer.files; }});
-  }}
-  if (form && fi) {{
-    form.addEventListener('submit', e => {{
-      if (!fi.files.length) return;
-      e.preventDefault();
-      const fd = new FormData(form);
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', form.action, true);
-      pWrap.style.display = 'block';
-      btn.disabled = true;
-      xhr.upload.onprogress = ev => {{
-        if (ev.lengthComputable) {{
-          const pct = Math.round((ev.loaded / ev.total) * 100);
-          pBar.style.width = pct + '%';
-          statusEl.textContent = 'Mengunggah... ' + pct + '%';
-        }}
-      }};
-      xhr.onload = () => {{
-        if (xhr.status >= 200 && xhr.status < 400) {{
-          pBar.style.width = '100%';
-          statusEl.textContent = 'Upload selesai! Memuat ulang...';
-          window.location.reload();
-        }} else {{
-          statusEl.textContent = 'Upload gagal (' + xhr.status + '): ' + xhr.responseText;
-          btn.disabled = false;
-        }}
-      }};
-      xhr.onerror = () => {{
-        statusEl.textContent = 'Koneksi terputus saat mengunggah.';
-        btn.disabled = false;
-      }};
-      xhr.send(fd);
+  const pickBtn = document.getElementById('pickBtn');
+  const mkdirBtn = document.getElementById('mkdirBtn');
+  const cancelBtn = document.getElementById('cancelUploadBtn');
+  const qList = document.getElementById('queueList');
+  let activeXhr = null;
+  let aborted = false;
+
+  if (mkdirBtn) {{
+    mkdirBtn.addEventListener('click', async () => {{
+      const name = prompt('Nama folder baru:');
+      if (!name || !name.trim()) return;
+      const prefixBase = baseHref.endsWith('/') ? baseHref : (baseHref + '/');
+      const url = prefixBase + encodeURIComponent(name.trim());
+      const resp = await fetch(url, {{ method: 'MKCOL' }});
+      if (resp.ok || resp.status === 201) window.location.reload();
+      else alert('Gagal membuat folder (' + resp.status + ')');
     }});
   }}
+
+  function fmtBytes(b) {{
+    if (b >= 1048576) return (b / 1048576).toFixed(2) + ' MB';
+    if (b >= 1024) return (b / 1024).toFixed(1) + ' KB';
+    return b + ' B';
+  }}
+
+  async function uploadFiles(fileList) {{
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    aborted = false;
+    qList.innerHTML = '';
+    cancelBtn.style.display = 'inline-flex';
+    const prefixBase = baseHref.endsWith('/') ? baseHref : (baseHref + '/');
+
+    let okCount = 0;
+    for (const file of files) {{
+      if (aborted) break;
+      const row = document.createElement('div');
+      row.className = 'q-item';
+      const label = document.createElement('div');
+      label.textContent = 'Menyiapkan ' + file.name + '...';
+      const bar = document.createElement('div');
+      bar.className = 'q-bar';
+      const fill = document.createElement('div');
+      fill.className = 'q-fill';
+      bar.appendChild(fill);
+      row.appendChild(label);
+      row.appendChild(bar);
+      qList.appendChild(row);
+
+      const url = prefixBase + encodeURIComponent(file.name);
+      const startTime = Date.now();
+      const ok = await new Promise((resolve) => {{
+        const xhr = new XMLHttpRequest();
+        activeXhr = xhr;
+        xhr.open('PUT', url, true);
+        xhr.upload.onprogress = (e) => {{
+          if (e.lengthComputable) {{
+            const pct = Math.round((e.loaded / e.total) * 100);
+            const secs = Math.max((Date.now() - startTime) / 1000, 0.1);
+            const speed = (e.loaded / 1048576) / secs;
+            fill.style.width = pct + '%';
+            label.textContent = file.name + ' — ' + pct + '% (' + fmtBytes(e.loaded) + ' / ' + fmtBytes(e.total) + ', ' + speed.toFixed(2) + ' MB/s)';
+          }}
+        }};
+        xhr.onload = () => {{
+          activeXhr = null;
+          if (xhr.status >= 200 && xhr.status < 300) {{
+            fill.style.width = '100%';
+            fill.style.background = '#22c55e';
+            label.textContent = 'Selesai: ' + file.name + ' (' + fmtBytes(file.size) + ')';
+            resolve(true);
+          }} else {{
+            fill.style.background = '#ef4444';
+            label.textContent = 'Gagal (' + xhr.status + '): ' + file.name;
+            resolve(false);
+          }}
+        }};
+        xhr.onerror = () => {{ activeXhr = null; fill.style.background = '#ef4444'; label.textContent = 'Koneksi putus: ' + file.name; resolve(false); }};
+        xhr.onabort = () => {{ activeXhr = null; fill.style.background = '#f59e0b'; label.textContent = 'Dibatalkan: ' + file.name; resolve(false); }};
+        xhr.send(file);
+      }});
+      if (ok) okCount++;
+    }}
+    cancelBtn.style.display = 'none';
+    if (okCount > 0 && !aborted) {{
+      setTimeout(() => window.location.reload(), 400);
+    }}
+  }}
+
+  if (pickBtn && fi) {{
+    pickBtn.addEventListener('click', () => fi.click());
+    fi.addEventListener('change', () => uploadFiles(fi.files));
+  }}
+  if (cancelBtn) {{
+    cancelBtn.addEventListener('click', () => {{
+      aborted = true;
+      if (activeXhr) activeXhr.abort();
+    }});
+  }}
+  if (dz) {{
+    ['dragenter','dragover'].forEach(ev => dz.addEventListener(ev, e => {{ e.preventDefault(); dz.classList.add('drag'); }}));
+    ['dragleave','drop'].forEach(ev => dz.addEventListener(ev, e => {{ e.preventDefault(); dz.classList.remove('drag'); }}));
+    dz.addEventListener('drop', e => uploadFiles(e.dataTransfer.files));
+  }}
+}})();
 </script>
 </body>
 </html>"#,
+        svg_icon = FAVICON_SVG,
         title = html_escape(profile_name),
-        path = html_escape(vpath),
+        breadcrumbs = breadcrumbs,
         user = html_escape(&user.username),
-        upload_section = upload_section,
+        json_href = json_href,
+        upload_toolbar = upload_toolbar,
         rows = rows,
+        count = entries.len(),
+        base_href_json = serde_json::to_string(&base_href).unwrap_or_else(|_| "\"/\"".to_string()),
     );
 
     Html(html).into_response()

@@ -334,7 +334,7 @@ async fn test_multi_protocol_webdav_sftp_ftp_end_to_end() {
         .unwrap();
     assert_eq!(html_resp.status(), 200);
     let html = html_resp.text().await.unwrap();
-    assert!(html.contains("ProtoDeck Web Upload"));
+    assert!(html.contains("ProtoDeck Dufs-Style WebDAV File Manager"));
     assert!(html.contains("href=\"/inbox/note.txt\""));
     assert!(!html.contains("note%2Etxt"));
 
@@ -463,7 +463,7 @@ async fn test_multi_protocol_webdav_sftp_ftp_end_to_end() {
 }
 
 #[test]
-fn test_config_overwrite_firewall_ps_and_icon_renderer() {
+fn test_config_overwrite_and_icon_renderer() {
     // ConfigStore::save must overwrite an existing config.toml cleanly multiple times
     let dir = TempDir::new().unwrap();
     let store = ConfigStore::in_dir(dir.path().to_path_buf()).unwrap();
@@ -475,25 +475,254 @@ fn test_config_overwrite_firewall_ps_and_icon_renderer() {
     let reloaded = store.load_or_init().unwrap();
     assert!(!reloaded.general.start_minimized);
 
-    // PowerShell Firewall script & UTF-16LE Base64 encoding
+    // Procedural icon renderer exact RGBA buffer size and non-transparent pixels
+    let rgba = protodeck::ui::icon::render_app_icon_rgba(64);
+    assert_eq!(rgba.len(), 64 * 64 * 4);
+    assert!(rgba.chunks_exact(4).any(|px| px[3] > 200));
+    assert!(rgba.chunks_exact(4).any(|px| px[3] == 0)); // rounded transparent corners
+}
+
+#[test]
+fn test_netsh_firewall_parser_and_cmd_script() {
+    use protodeck::network::firewall::{
+        build_firewall_cmd_script, evaluate_profile_firewall, parse_netsh_rules, port_spec_matches,
+        remote_ip_is_any, FirewallRuleStatus,
+    };
+
+    assert!(port_spec_matches("5000", 5000));
+    assert!(port_spec_matches("5000-5010", 5005));
+    assert!(port_spec_matches("2121, 50000-50050", 50025));
+    assert!(!port_spec_matches("2121, 50000-50050", 8080));
+    assert!(remote_ip_is_any("Any"));
+    assert!(remote_ip_is_any("0.0.0.0-255.255.255.255"));
+    assert!(!remote_ip_is_any("LocalSubnet"));
+
+    let exe = std::path::Path::new(r"C:\Apps\protodeck.exe");
+
+    // 1. Exact rule name with RemoteIP: Any -> ConfiguredAnyIp
+    let sample_any = r#"
+Rule Name:                            ProtoDeck-WebDAV-5000
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+Profiles:                             Domain,Private,Public
+LocalIP:                              Any
+RemoteIP:                             Any
+Protocol:                             TCP
+LocalPort:                            5000
+Action:                               Allow
+"#;
+    let eval1 = evaluate_profile_firewall(
+        &parse_netsh_rules(sample_any),
+        "ProtoDeck-WebDAV-5000",
+        5000,
+        Some(exe),
+    );
+    assert_eq!(eval1.status, FirewallRuleStatus::ConfiguredAnyIp);
+    assert!(!eval1.has_blocking_app_rule);
+
+    // 2. Manual custom-named rule matching TCP port + RemoteIP: Any -> ConfiguredAnyIp
+    let sample_custom = r#"
+Rule Name:                            Allow Port 5000
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+RemoteIP:                             Any
+Protocol:                             TCP
+LocalPort:                            5000
+Action:                               Allow
+"#;
+    let eval2 = evaluate_profile_firewall(
+        &parse_netsh_rules(sample_custom),
+        "ProtoDeck-WebDAV-5000",
+        5000,
+        Some(exe),
+    );
+    assert_eq!(eval2.status, FirewallRuleStatus::ConfiguredAnyIp);
+
+    // 3. Rule restricted to LocalSubnet -> ConfiguredRestricted
+    let sample_restricted = r#"
+Rule Name:                            ProtoDeck-WebDAV-5000
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+RemoteIP:                             LocalSubnet
+Protocol:                             TCP
+LocalPort:                            5000
+Action:                               Allow
+"#;
+    let eval3 = evaluate_profile_firewall(
+        &parse_netsh_rules(sample_restricted),
+        "ProtoDeck-WebDAV-5000",
+        5000,
+        Some(exe),
+    );
+    assert_eq!(eval3.status, FirewallRuleStatus::ConfiguredRestricted);
+
+    // 4. Inbound Block rule targeting exe placed AFTER Allow rule must still set has_blocking_app_rule
+    let sample_block_after = r#"
+Rule Name:                            ProtoDeck-WebDAV-5000
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+RemoteIP:                             Any
+Protocol:                             TCP
+LocalPort:                            5000
+Action:                               Allow
+
+Rule Name:                            Windows Defender Block
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+Program:                              C:\Apps\protodeck.exe
+Protocol:                             Any
+LocalPort:                            Any
+Action:                               Block
+"#;
+    let eval4 = evaluate_profile_firewall(
+        &parse_netsh_rules(sample_block_after),
+        "ProtoDeck-WebDAV-5000",
+        5000,
+        Some(exe),
+    );
+    assert!(eval4.has_blocking_app_rule);
+
+    // 5. Elevated .cmd script uses ONLY netsh.exe (zero powershell), deletes old app rules, sets edge=yes remoteip=any profile=any
     let mut ftp_profile = ServerProfile::default();
     ftp_profile.name = "FTP Test".into();
     ftp_profile.protocol = ProtocolKind::Ftp;
     ftp_profile.port = 2121;
     ftp_profile.ftp_passive_start = 50000;
     ftp_profile.ftp_passive_end = 50050;
-    let exe = std::path::Path::new(r"C:\Apps\protodeck.exe");
-    let ps = protodeck::network::firewall::build_firewall_apply_powershell(&ftp_profile, Some(exe));
-    assert!(ps.contains("-Action Block"));
-    assert!(ps.contains("Remove-NetFirewallRule"));
-    assert!(ps.contains("RemoteAddress Any"));
-    assert!(ps.contains("'50000-50050'"));
-    let encoded = protodeck::network::firewall::encode_powershell_utf16le_base64("Write-Output 'OK'");
-    assert!(!encoded.is_empty());
+    let log_path = std::path::Path::new(r"C:\Temp\fw.log");
+    let script = build_firewall_cmd_script(&ftp_profile, Some(exe), log_path);
+    assert!(script.contains("netsh.exe"));
+    assert!(script.contains("delete rule name=all program=\"C:\\Apps\\protodeck.exe\""));
+    assert!(script.contains("remoteip=any"));
+    assert!(script.contains("profile=any"));
+    assert!(script.contains("edge=yes"));
+    assert!(script.contains("localport=2121,50000-50050"));
+    assert!(!script.to_ascii_lowercase().contains("powershell"));
+}
 
-    // Procedural icon renderer exact RGBA buffer size and non-transparent pixels
-    let rgba = protodeck::ui::icon::render_app_icon_rgba(64);
-    assert_eq!(rgba.len(), 64 * 64 * 4);
-    assert!(rgba.chunks_exact(4).any(|px| px[3] > 200));
-    assert!(rgba.chunks_exact(4).any(|px| px[3] == 0)); // rounded transparent corners
+#[tokio::test]
+async fn test_dufs_style_webdav_no_auth_json_and_crud() {
+    let tmp = TempDir::new().unwrap();
+    let inbox_dir = tmp.path().join("inbox");
+    fs::create_dir_all(&inbox_dir).unwrap();
+
+    let crypto = ConfigCrypto::from_key([9u8; 32]);
+    let security = SecurityGuard::new(SecurityConfig::default(), crypto);
+    let telemetry = TelemetryHub::new();
+    let manager = ServerManager::new(security, telemetry, tmp.path().to_path_buf());
+
+    let user = UserAccount {
+        id: "u1".into(),
+        username: "dufs_guest".into(),
+        password_hash: hash_password("unused").unwrap(),
+        digest_ha1_enc: None,
+        ssh_public_keys: vec![],
+        enabled: true,
+        mounts: vec![VirtualMount {
+            virtual_path: "/inbox".into(),
+            host_path: inbox_dir.to_string_lossy().into(),
+            permission: MountPermission::ReadWrite,
+        }],
+    };
+
+    let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let port = find_free_port(lo, 16000).unwrap();
+    let profile = ServerProfile {
+        id: "p_dufs".into(),
+        name: "Dufs Mode".into(),
+        protocol: ProtocolKind::WebDav,
+        bind_ip: "127.0.0.1".into(),
+        port,
+        allowed_users: vec!["u1".into()],
+        webdav_auth_mode: WebDavAuthMode::NoAuth,
+        enable_browser_ui: true,
+        ..ServerProfile::default()
+    };
+
+    manager.start_profile(profile, vec![user]).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", port);
+    let client = reqwest::Client::new();
+
+    // No-Auth GET / and GET /inbox return 200 HTML immediately without 401!
+    let r_root = client
+        .get(format!("{}/", base))
+        .header("Accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_root.status(), 200);
+    assert!(r_root.text().await.unwrap().contains("ProtoDeck Dufs-Style WebDAV File Manager"));
+
+    let r_inbox = client
+        .get(format!("{}/inbox", base))
+        .header("Accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_inbox.status(), 200);
+
+    // MKCOL /inbox/sub
+    let mkcol = client
+        .request(reqwest::Method::from_bytes(b"MKCOL").unwrap(), format!("{}/inbox/sub", base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mkcol.status(), 201);
+
+    // PUT /inbox/sub/a.txt
+    let put = client
+        .put(format!("{}/inbox/sub/a.txt", base))
+        .body("hello dufs")
+        .send()
+        .await
+        .unwrap();
+    assert!(put.status().is_success());
+
+    // ?json directory listing
+    let jresp = client
+        .get(format!("{}/inbox/sub?json", base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(jresp.status(), 200);
+    let jval: serde_json::Value = serde_json::from_str(&jresp.text().await.unwrap()).unwrap();
+    assert_eq!(jval["path"], "/inbox/sub");
+    assert_eq!(jval["can_upload"], true);
+    assert_eq!(jval["can_delete"], true);
+    assert_eq!(jval["entries"][0]["name"], "a.txt");
+
+    // MOVE /inbox/sub/a.txt -> /inbox/sub/b.txt
+    let mv = client
+        .request(reqwest::Method::from_bytes(b"MOVE").unwrap(), format!("{}/inbox/sub/a.txt", base))
+        .header("Destination", format!("{}/inbox/sub/b.txt", base))
+        .header("Overwrite", "T")
+        .send()
+        .await
+        .unwrap();
+    assert!(mv.status().is_success(), "MOVE status: {}", mv.status());
+
+    // GET /inbox/sub/b.txt
+    let get_b = client
+        .get(format!("{}/inbox/sub/b.txt", base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_b.status(), 200);
+    assert_eq!(get_b.text().await.unwrap(), "hello dufs");
+
+    // DELETE /inbox/sub/b.txt
+    let del = client
+        .delete(format!("{}/inbox/sub/b.txt", base))
+        .send()
+        .await
+        .unwrap();
+    assert!(del.status().is_success());
+    assert!(!inbox_dir.join("sub").join("b.txt").exists());
+
+    manager.stop_all().await;
 }

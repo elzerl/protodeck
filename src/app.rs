@@ -400,7 +400,7 @@ impl eframe::App for ProtoDeckApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(
-                        RichText::new("ProtoDeck v1.0.1")
+                        RichText::new("ProtoDeck v1.0.2")
                             .color(colors::ACCENT_CYAN)
                             .strong()
                             .size(16.0),

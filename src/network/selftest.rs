@@ -6,10 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::config::models::{IpFilterMode, ProtocolKind, SecurityConfig, ServerProfile, UserAccount, WebDavAuthMode};
-use crate::network::firewall::{
-    check_profile_firewall_rule, get_windows_network_profiles, has_blocking_app_firewall_rule,
-    FirewallRuleStatus,
-};
+use crate::network::firewall::{inspect_profile_firewall, FirewallRuleStatus};
 use crate::network::interfaces::{discover_interfaces, is_apipa_ipv4, primary_lan_ip};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,32 +164,30 @@ pub async fn run_profile_self_test(
         }
     }
 
-    // 5. Windows Firewall & Network Profile Check
-    let fw_status = check_profile_firewall_rule(&profile);
-    let blocked_app = has_blocking_app_firewall_rule();
-    let net_profiles = get_windows_network_profiles();
-    let public_net_names: Vec<String> = net_profiles
-        .iter()
-        .filter(|(_, cat)| cat.eq_ignore_ascii_case("Public"))
-        .map(|(alias, _)| alias.clone())
-        .collect();
+    // 5. Windows Firewall Check (native netsh parser — zero PowerShell)
+    let fw_eval = inspect_profile_firewall(&profile);
+    let rule_note = fw_eval
+        .matched_rule_summary
+        .as_deref()
+        .map(|s| format!(" [{}]", s))
+        .unwrap_or_default();
 
-    if blocked_app {
+    if fw_eval.has_blocking_app_rule {
         needs_firewall_fix = true;
         checks.push(DiagnosticCheck {
             title: "Windows Firewall".to_string(),
             level: CheckLevel::Fail,
-            detail: "Ditemukan aturan Inbound BLOCK Windows Defender untuk protodeck.exe! Aturan BLOCK ini memutus seluruh akses dari HP meskipun port sudah di-Allow.".to_string(),
-            fix_hint: Some("Klik tombol 'Buka Firewall Windows' untuk menghapus BLOCK rule dan membuat aturan ALLOW otomatis.".to_string()),
+            detail: format!("Ditemukan aturan Inbound BLOCK Windows Defender untuk protodeck.exe atau port {}! Aturan BLOCK memutus seluruh akses lintas gateway.", profile.port),
+            fix_hint: Some("Klik 'Buka Firewall Windows' atau 'Copy Perintah Admin' untuk menghapus BLOCK rule dan membuat ALLOW remoteip=any.".to_string()),
         });
     } else {
-        match fw_status {
+        match fw_eval.status {
             FirewallRuleStatus::ConfiguredAnyIp => {
                 checks.push(DiagnosticCheck {
                     title: "Windows Firewall".to_string(),
                     level: CheckLevel::Pass,
-                    detail: format!("Aturan Inbound TCP {} sudah aktif (remoteip=any, lintas gateway).", profile.firewall_ports_spec()),
-                    fix_hint: None,
+                    detail: format!("Aturan Inbound TCP {} sudah aktif dengan RemoteIP=Any (lintas gateway).{}", profile.firewall_ports_spec(), rule_note),
+                    fix_hint: Some("Jika PC satu gateway bisa akses tetapi beda gateway/HP masih gagal, cek filter VLAN/router kantor (coba port 8080/8000) atau firewall antivirus pihak ketiga.".to_string()),
                 });
             }
             FirewallRuleStatus::ConfiguredRestricted => {
@@ -200,22 +195,17 @@ pub async fn run_profile_self_test(
                 checks.push(DiagnosticCheck {
                     title: "Windows Firewall".to_string(),
                     level: CheckLevel::Warn,
-                    detail: "Aturan Firewall hanya mengizinkan Local Subnet (bukan Any IP / lintas gateway).".to_string(),
-                    fix_hint: Some("Klik 'Buka Firewall Windows' agar HP dari beda subnet/gateway tetap tembus.".to_string()),
+                    detail: format!("Aturan Firewall hanya mengizinkan LocalSubnet (1 gateway saja — itulah sebabnya PC satu gateway bisa akses, sedangkan HP/PC beda gateway diblokir).{}", rule_note),
+                    fix_hint: Some("Klik 'Buka Firewall Windows' (atau 'Copy Perintah Admin') agar RemoteIP berubah menjadi Any.".to_string()),
                 });
             }
             FirewallRuleStatus::Missing => {
                 needs_firewall_fix = true;
-                let extra = if !public_net_names.is_empty() {
-                    format!(" Jaringan '{}' terdeteksi sebagai Public (Windows 11 memblokir koneksi masuk secara default).", public_net_names.join(", "))
-                } else {
-                    String::new()
-                };
                 checks.push(DiagnosticCheck {
                     title: "Windows Firewall".to_string(),
                     level: CheckLevel::Fail,
-                    detail: format!("Belum ada aturan Inbound TCP {} untuk ProtoDeck di Windows Firewall.{}", profile.firewall_ports_spec(), extra),
-                    fix_hint: Some("Klik tombol 'Buka Firewall Windows' di bawah ini untuk membuat aturan otomatis (UAC).".to_string()),
+                    detail: format!("Belum ada aturan Inbound ALLOW TCP {} untuk ProtoDeck di Windows Firewall.", profile.firewall_ports_spec()),
+                    fix_hint: Some("Klik 'Buka Firewall Windows' atau 'Copy Perintah Admin' lalu jalankan di CMD Administrator.".to_string()),
                 });
             }
             FirewallRuleStatus::NonWindowsPlatform => {
@@ -232,7 +222,7 @@ pub async fn run_profile_self_test(
                     title: "Windows Firewall".to_string(),
                     level: CheckLevel::Warn,
                     detail: format!("Tidak bisa membaca status Firewall: {}", e),
-                    fix_hint: Some("Coba klik 'Buka Firewall Windows' untuk menerapkan aturan ulang.".to_string()),
+                    fix_hint: Some("Gunakan tombol 'Copy Perintah Admin' dan jalankan di CMD Administrator.".to_string()),
                 });
             }
         }
