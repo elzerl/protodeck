@@ -6,12 +6,13 @@ Unicode true
 
 !define APP_NAME "ProtoDeck"
 !define APP_PUBLISHER "Elzerl Studio"
-!define APP_VERSION "1.0.7"
-!define APP_VERSION_FULL "1.0.7.0"
+!define APP_VERSION "1.0.8"
+!define APP_VERSION_FULL "1.0.8.0"
 !define APP_EXE "protodeck.exe"
 !define APP_URL "https://github.com/elzerl/protodeck"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ProtoDeck"
 !define STARTUP_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
+!define STARTUP_APPROVED_KEY "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
@@ -74,6 +75,13 @@ Section "${APP_NAME} Core (Wajib)" SecCore
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\Uninstall.exe" 0
 
+  ; If user already had ProtoDeck registered in Windows Startup, update path to new $INSTDIR
+  ReadRegStr $R0 HKCU "${STARTUP_KEY}" "${APP_NAME}"
+  StrCmp $R0 "" skip_existing_startup
+    WriteRegStr HKCU "${STARTUP_KEY}" "${APP_NAME}" '"$INSTDIR\${APP_EXE}"'
+    WriteRegBin HKCU "${STARTUP_APPROVED_KEY}" "${APP_NAME}" 020000000000000000000000
+  skip_existing_startup:
+
   ; Calculate installed size in KB for Control Panel
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
   IntFmt $0 "0x%08X" $0
@@ -97,6 +105,11 @@ Section "Shortcut Desktop" SecDesktop
   CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 SectionEnd
 
+Section /o "Jalankan otomatis saat Windows Startup" SecStartup
+  WriteRegStr HKCU "${STARTUP_KEY}" "${APP_NAME}" '"$INSTDIR\${APP_EXE}" --minimized'
+  WriteRegBin HKCU "${STARTUP_APPROVED_KEY}" "${APP_NAME}" 020000000000000000000000
+SectionEnd
+
 Section "Uninstall"
   ; Stop running ProtoDeck before removing binary
   nsExec::ExecToStack 'taskkill /IM "${APP_EXE}" /F'
@@ -116,7 +129,8 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
 
-  ; Remove Control Panel Uninstall & optional Startup entries
+  ; Remove Control Panel Uninstall & Startup entries
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
   DeleteRegValue HKCU "${STARTUP_KEY}" "${APP_NAME}"
+  DeleteRegValue HKCU "${STARTUP_APPROVED_KEY}" "${APP_NAME}"
 SectionEnd

@@ -907,3 +907,51 @@ fn test_vfs_direct_root_and_multi_drive_mounts() {
     assert!(vfs2.list_dir("/drive-e").unwrap().iter().any(|e| e.name == "arsip_e.txt"));
 }
 
+#[test]
+fn test_windows_startup_command_and_extractor() {
+    use protodeck::network::firewall::{
+        build_windows_startup_command, extract_exe_from_startup_cmd, WindowsStartupStatus,
+    };
+
+    // Extended \\?\ prefix must be stripped; --minimized added only when start_minimized == true
+    let ext_path = std::path::Path::new(r"\\?\C:\Users\Elzerl\AppData\Local\Programs\ProtoDeck\protodeck.exe");
+    let cmd_visible = build_windows_startup_command(ext_path, false);
+    assert_eq!(
+        cmd_visible,
+        r#""C:\Users\Elzerl\AppData\Local\Programs\ProtoDeck\protodeck.exe""#
+    );
+
+    let cmd_min = build_windows_startup_command(ext_path, true);
+    assert_eq!(
+        cmd_min,
+        r#""C:\Users\Elzerl\AppData\Local\Programs\ProtoDeck\protodeck.exe" --minimized"#
+    );
+
+    assert_eq!(
+        extract_exe_from_startup_cmd(&cmd_min),
+        r"C:\Users\Elzerl\AppData\Local\Programs\ProtoDeck\protodeck.exe"
+    );
+    assert_eq!(
+        extract_exe_from_startup_cmd(r"C:\Apps\protodeck.exe --minimized"),
+        r"C:\Apps\protodeck.exe"
+    );
+
+    // Verify summary wording for Windows 11 Task Manager disabled state
+    let st_disabled = WindowsStartupStatus {
+        supported: true,
+        registered: true,
+        command: Some(cmd_min.clone()),
+        path_matches_current_exe: true,
+        disabled_by_task_manager: true,
+    };
+    assert!(st_disabled.summary().contains("Task Manager"));
+
+    let st_ok = WindowsStartupStatus {
+        supported: true,
+        registered: true,
+        command: Some(cmd_visible),
+        path_matches_current_exe: true,
+        disabled_by_task_manager: false,
+    };
+    assert!(st_ok.summary().contains("Aktif di Windows Startup"));
+}

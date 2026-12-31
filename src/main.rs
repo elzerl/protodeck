@@ -35,7 +35,7 @@ fn main() -> Result<()> {
         None,
         None,
         format!(
-            "ProtoDeck v1.0.7 initialized (data dir: {})",
+            "ProtoDeck v1.0.8 initialized (data dir: {})",
             store.data_dir.display()
         ),
     );
@@ -100,11 +100,16 @@ fn main() -> Result<()> {
         }
     });
 
+    // When started via Windows Startup (--minimized) or start_minimized=true, create the window hidden
+    // on Windows so it never flashes at logon; ProtoDeckApp will reveal it if System Tray init fails.
+    let launch_hidden = cfg!(windows) && (start_minimized || config.general.start_minimized);
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ProtoDeck v1.0.7 — Multi-Protocol File Server")
+            .with_title("ProtoDeck v1.0.8 — Multi-Protocol File Server")
             .with_inner_size([1100.0, 690.0])
             .with_min_inner_size([860.0, 540.0])
+            .with_visible(!launch_hidden)
             .with_icon(std::sync::Arc::new(protodeck::ui::icon::window_icon_data())),
         centered: true,
         persist_window: false,

@@ -26,18 +26,18 @@ For the complete technical specification (in Indonesian), see [PRD.md](PRD.md).
 
 ProtoDeck separates the `egui` UI thread from the `tokio` networking runtime using async channels (`mpsc` and `watch`), keeping the interface responsive during large transfers. Each server instance uses `tokio_util::sync::CancellationToken` for clean shutdown and immediate port release.
 
-## Prebuilt Windows Binaries (`v1.0.7` — Publisher: Elzerl Studio)
+## Prebuilt Windows Binaries (`v1.0.8` — Publisher: Elzerl Studio)
 
 - **Windows Installer / Setup (recommended — registers in Control Panel):** [dist/ProtoDeck-Setup.exe](dist/ProtoDeck-Setup.exe)
 - **Windows x64 Portable executable:** [dist/protodeck.exe](dist/protodeck.exe)
 - **SHA-256 checksums:** [dist/SHA256SUMS.txt](dist/SHA256SUMS.txt)
 
-### What's New in v1.0.7
-- **Windows Setup Installer (`ProtoDeck-Setup.exe`) & Publisher Metadata:** Installs cleanly into `%LOCALAPPDATA%\Programs\ProtoDeck`, registers in **Windows Control Panel → Programs and Features** & **Windows 11 Installed Apps** under publisher **Elzerl Studio** with icon, Start Menu & Desktop shortcuts, clean Uninstaller, and seamless in-app Auto-Update version sync.
-- **Fixed Multi-Drive (`D:\` + `E:\`) & Optional Direct Root `/` Mounts:** Fixed VFS symlink/canonicalize checks on Windows drive roots, added bare drive normalization (`D:` -> `D:\`), added optional **"Mount langsung di root `/`" (without `/inbox` wrapper)** with full WebDAV/SFTP/FTP read-write support, auto-suggested unique drive paths (`/drive-d`, `/drive-e`), and duplicate mount guard.
-- **Minimalist Top Bar, Rectangular Version Tag & Update Toast:** Streamlined header height (`46px`), replaced rounded version pill with a crisp rectangular monospace tag (`v1.0.7`), and added a floating frosted notification toast when checking updates (*"ProtoDeck sudah versi terbaru"* or *"Versi baru tersedia"*).
-- **Automatic Log Cleanup Cycle:** Configurable periodic auto-pruning in **Activity Logs** (`Nonaktif`, `15 menit`, `30 menit`, `1 jam`, `6 jam`, `24 jam`, default `1 jam`).
-- **Previous features included:** Single-instance guard, responsive Win32 System Tray (`Show`/`Exit`/left-click), **Exit App** button + `X`-to-Tray, upgraded **Live Monitor** with 30s bandwidth chart & 5-min recent clients, centered Master Password lock screen, clean monochrome glass UI, Dufs-style WebDAV, and native `netsh.exe` Windows 11 Firewall helper.
+### What's New in v1.0.8
+- **Reliable Windows 11 Startup & `StartupApproved` Sync:** Uses `RegCreateKeyExW` on `HKCU\...\Run`, strips `\\?\` extended path prefixes, and explicitly writes Windows 11 `Explorer\StartupApproved\Run` approval (`0x02`) so Task Manager never silently blocks Startup.
+- **Self-Healing Startup Path & Mode Matching:** Respects your *"Mulai tersembunyi di System Tray (`--minimized`)"* checkbox instead of forcing hidden startup unconditionally, and automatically heals stale Registry paths whenever you move `protodeck.exe` or upgrade via `ProtoDeck-Setup.exe`.
+- **Windows Boot Race Protection:** Launches truly hidden via `ViewportBuilder::with_visible(false)` when minimized, retries System Tray initialization (up to 12 × 400ms) while `explorer.exe` starts (falling back to a visible window if tray is unavailable), and performs delayed 4s & 12s background retries to refresh LAN/Wi-Fi DHCP interfaces and bind `auto_start` server profiles cleanly after boot.
+- **Live Startup Inspector & Setup v1.0.8:** Added live Windows Startup Registry status + 1-click **"Perbaiki / Sinkronkan Startup"** button in **Settings**, plus an optional Windows Startup component in `ProtoDeck-Setup.exe`.
+- **Previous features included:** Windows Setup Installer (`Elzerl Studio`), multi-drive (`D:\` + `E:\`) & optional direct root `/` mounts, auto log cleanup cycle, minimalist Top Bar + update toast, single-instance guard, responsive Win32 System Tray, upgraded Live Monitor, centered Master Password lock screen, clean monochrome glass UI, Dufs-style WebDAV, and native `netsh.exe` Windows 11 Firewall helper.
 
 ## Quick Start
 

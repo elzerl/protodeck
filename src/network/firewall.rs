@@ -703,14 +703,202 @@ pub fn open_url_in_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Register or unregister ProtoDeck in Windows Startup (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
+/// Builds the exact command line written to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+/// Strips any `\\?\` extended prefix that Windows Explorer's Run key launcher cannot execute.
+pub fn build_windows_startup_command(exe_path: &Path, start_minimized: bool) -> String {
+    let raw = exe_path.to_string_lossy();
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    if start_minimized {
+        format!("\"{}\" --minimized", clean)
+    } else {
+        format!("\"{}\"", clean)
+    }
+}
+
+/// Extracts the executable path portion from a Windows Run registry command string.
+pub fn extract_exe_from_startup_cmd(cmd: &str) -> String {
+    let trimmed = cmd.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some((quoted, _)) = rest.split_once('"') {
+            return quoted.to_string();
+        }
+    }
+    trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WindowsStartupStatus {
+    pub supported: bool,
+    pub registered: bool,
+    pub command: Option<String>,
+    pub path_matches_current_exe: bool,
+    pub disabled_by_task_manager: bool,
+}
+
+impl WindowsStartupStatus {
+    pub fn summary(&self) -> String {
+        if !self.supported {
+            return "Windows Startup hanya aktif di Windows.".to_string();
+        }
+        if !self.registered {
+            return "Belum terdaftar di Windows Startup Registry.".to_string();
+        }
+        if self.disabled_by_task_manager {
+            return "Terdaftar, tetapi DINONAKTIFKAN di Windows Task Manager (Startup Apps) — klik 'Perbaiki / Sinkronkan' untuk mengaktifkan kembali.".to_string();
+        }
+        if !self.path_matches_current_exe {
+            return format!(
+                "Path Startup lama tidak cocok ({}) — klik 'Perbaiki / Sinkronkan'.",
+                self.command.as_deref().unwrap_or("-")
+            );
+        }
+        format!(
+            "Aktif di Windows Startup: {}",
+            self.command.as_deref().unwrap_or("-")
+        )
+    }
+}
+
+/// Inspects both `HKCU\...\Run\ProtoDeck` and Windows 11 `Explorer\StartupApproved\Run\ProtoDeck`.
 #[cfg(windows)]
-pub fn set_windows_auto_start(enable: bool) -> Result<()> {
+pub fn inspect_windows_auto_start() -> WindowsStartupStatus {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_SET_VALUE, REG_SZ,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+        REG_BINARY, REG_SZ,
+    };
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    let mut status = WindowsStartupStatus {
+        supported: true,
+        ..Default::default()
+    };
+
+    let run_subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let value_name = to_wide("ProtoDeck");
+    let mut hkey: HKEY = std::ptr::null_mut();
+
+    let open_res = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            run_subkey.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+    };
+    if open_res == 0 {
+        let mut reg_type: u32 = 0;
+        let mut buf_bytes: u32 = 0;
+        let q1 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                std::ptr::null_mut(),
+                &mut buf_bytes,
+            )
+        };
+        if q1 == 0 && reg_type == REG_SZ && buf_bytes >= 2 {
+            let mut raw = vec![0u8; buf_bytes as usize];
+            let q2 = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    value_name.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut reg_type,
+                    raw.as_mut_ptr(),
+                    &mut buf_bytes,
+                )
+            };
+            if q2 == 0 {
+                let u16s: Vec<u16> = raw
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .take_while(|&w| w != 0)
+                    .collect();
+                let cmd = String::from_utf16_lossy(&u16s);
+                if !cmd.trim().is_empty() {
+                    status.registered = true;
+                    let reg_exe = extract_exe_from_startup_cmd(&cmd);
+                    if let Ok(cur_exe) = std::env::current_exe() {
+                        let cur_s = cur_exe.to_string_lossy();
+                        let cur_clean = cur_s.strip_prefix(r"\\?\").unwrap_or(&cur_s);
+                        status.path_matches_current_exe = paths_eq_win(&reg_exe, cur_clean);
+                    }
+                    status.command = Some(cmd);
+                }
+            }
+        }
+        unsafe {
+            RegCloseKey(hkey);
+        }
+    }
+
+    // Check Windows 10/11 Task Manager StartupApproved flag (byte 0: 0x02/0x06 = enabled, odd/0x03 = disabled)
+    let appr_subkey =
+        to_wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
+    let mut appr_key: HKEY = std::ptr::null_mut();
+    let open_appr = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            appr_subkey.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut appr_key,
+        )
+    };
+    if open_appr == 0 {
+        let mut reg_type: u32 = 0;
+        let mut data = [0u8; 32];
+        let mut len = data.len() as u32;
+        let q = unsafe {
+            RegQueryValueExW(
+                appr_key,
+                value_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                data.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        if q == 0 && reg_type == REG_BINARY && len >= 1 {
+            // In Windows StartupApproved, even low bits (0x02, 0x06) mean enabled; odd (0x03, 0x01) mean disabled.
+            if data[0] % 2 == 1 {
+                status.disabled_by_task_manager = true;
+            }
+        }
+        unsafe {
+            RegCloseKey(appr_key);
+        }
+    }
+
+    status
+}
+
+#[cfg(not(windows))]
+pub fn inspect_windows_auto_start() -> WindowsStartupStatus {
+    WindowsStartupStatus::default()
+}
+
+/// Register or unregister ProtoDeck in Windows Startup (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`)
+/// and ensures Windows 11 `Explorer\StartupApproved\Run` approves auto-launch.
+#[cfg(windows)]
+pub fn set_windows_auto_start(enable: bool, start_minimized: bool) -> Result<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -722,21 +910,28 @@ pub fn set_windows_auto_start(enable: bool) -> Result<()> {
     let mut hkey: HKEY = std::ptr::null_mut();
 
     let open_res = unsafe {
-        RegOpenKeyExW(
+        RegCreateKeyExW(
             HKEY_CURRENT_USER,
             subkey.as_ptr(),
             0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
             KEY_SET_VALUE,
+            std::ptr::null(),
             &mut hkey,
+            std::ptr::null_mut(),
         )
     };
     if open_res != 0 {
-        anyhow::bail!("Failed to open HKCU Run registry key (code {})", open_res);
+        anyhow::bail!(
+            "Gagal membuka/membuat HKCU Run registry key (kode {})",
+            open_res
+        );
     }
 
     let result = if enable {
         let exe_path = std::env::current_exe()?;
-        let cmd_val = format!("\"{}\" --minimized", exe_path.to_string_lossy());
+        let cmd_val = build_windows_startup_command(&exe_path, start_minimized);
         let wide_val = to_wide(&cmd_val);
         let byte_len = (wide_val.len() * std::mem::size_of::<u16>()) as u32;
         let set_res = unsafe {
@@ -751,26 +946,72 @@ pub fn set_windows_auto_start(enable: bool) -> Result<()> {
         };
         if set_res != 0 {
             Err(anyhow::anyhow!(
-                "Failed to write startup registry value (code {})",
+                "Gagal menulis Startup Registry (kode {})",
                 set_res
             ))
         } else {
-            Ok(())
+            Ok(cmd_val)
         }
     } else {
         unsafe {
             let _ = RegDeleteValueW(hkey, value_name.as_ptr());
         }
-        Ok(())
+        Ok(String::new())
     };
 
     unsafe {
         RegCloseKey(hkey);
     }
+
+    // Also update Windows 10/11 Explorer\StartupApproved\Run so Task Manager never blocks Startup
+    let appr_subkey =
+        to_wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
+    let mut appr_key: HKEY = std::ptr::null_mut();
+    let appr_open = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            appr_subkey.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut appr_key,
+            std::ptr::null_mut(),
+        )
+    };
+    if appr_open == 0 {
+        if enable {
+            let approved_bytes: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            unsafe {
+                let _ = RegSetValueExW(
+                    appr_key,
+                    value_name.as_ptr(),
+                    0,
+                    REG_BINARY,
+                    approved_bytes.as_ptr(),
+                    approved_bytes.len() as u32,
+                );
+            }
+        } else {
+            unsafe {
+                let _ = RegDeleteValueW(appr_key, value_name.as_ptr());
+            }
+        }
+        unsafe {
+            RegCloseKey(appr_key);
+        }
+    }
+
     result
 }
 
 #[cfg(not(windows))]
-pub fn set_windows_auto_start(_enable: bool) -> Result<()> {
-    Ok(())
+pub fn set_windows_auto_start(enable: bool, start_minimized: bool) -> Result<String> {
+    if enable {
+        let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("protodeck.exe"));
+        Ok(build_windows_startup_command(&exe, start_minimized))
+    } else {
+        Ok(String::new())
+    }
 }

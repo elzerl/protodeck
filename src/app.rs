@@ -13,8 +13,9 @@ use crate::core::auth::{hash_password, verify_password, SecurityGuard};
 use crate::core::manager::ProfileRunState;
 use crate::core::telemetry::{LogLevel, TelemetryHub};
 use crate::network::firewall::{
-    apply_cross_gateway_firewall_rule, check_profile_firewall_rule, open_url_in_browser,
-    remove_profile_firewall_rule, set_windows_auto_start, FirewallRuleStatus,
+    apply_cross_gateway_firewall_rule, check_profile_firewall_rule, inspect_windows_auto_start,
+    open_url_in_browser, remove_profile_firewall_rule, set_windows_auto_start, FirewallRuleStatus,
+    WindowsStartupStatus,
 };
 use crate::network::interfaces::{
     discover_interfaces, primary_lan_ip, NetworkInterfaceInfo,
@@ -86,6 +87,7 @@ pub enum UiEvent {
         staged_path: PathBuf,
     },
     UpdateFailed(String),
+    RefreshInterfaces,
 }
 
 pub struct ProtoDeckApp {
@@ -125,11 +127,13 @@ pub struct ProtoDeckApp {
     security_state: SecurityViewState,
     logs_state: LogsViewState,
     settings_state: SettingsViewState,
+    startup_status: WindowsStartupStatus,
     startup_status_msg: Option<String>,
 
     tray: Option<SystemTrayManager>,
     allow_close: Arc<AtomicBool>,
     start_hidden_pending: bool,
+    reveal_window_pending: bool,
     last_repaint: Instant,
 }
 
@@ -150,6 +154,36 @@ impl ProtoDeckApp {
         apply_dark_theme(&cc.egui_ctx);
         telemetry.set_log_retention_minutes(config.general.log_retention_minutes);
 
+        // Inspect & self-heal Windows Startup Registry entry on launch (fixes stale paths after move/install
+        // or Windows 11 Task Manager StartupApproved blocks when user enabled Auto-Start).
+        let mut startup_status = inspect_windows_auto_start();
+        if startup_status.supported
+            && config.general.auto_start_windows
+            && (!startup_status.registered
+                || !startup_status.path_matches_current_exe
+                || startup_status.disabled_by_task_manager)
+        {
+            match set_windows_auto_start(true, config.general.start_minimized) {
+                Ok(cmd) => {
+                    telemetry.log(
+                        LogLevel::Info,
+                        None,
+                        None,
+                        format!("Synced Windows Startup registry entry: {}", cmd),
+                    );
+                }
+                Err(err) => {
+                    telemetry.log(
+                        LogLevel::Warn,
+                        None,
+                        None,
+                        format!("Failed to auto-sync Windows Startup registry: {}", err),
+                    );
+                }
+            }
+            startup_status = inspect_windows_auto_start();
+        }
+
         let interfaces = discover_interfaces();
         // Only honor saved preferred_display_ip if it still exists and is neither loopback nor APIPA.
         let selected_display_ip = config
@@ -169,7 +203,7 @@ impl ProtoDeckApp {
             firewall_statuses.insert(p.id.clone(), check_profile_firewall_rule(p));
         }
 
-        // Trigger auto-start profiles
+        // Trigger auto-start profiles immediately
         let auto_profiles: Vec<ServerProfile> = config
             .profiles
             .iter()
@@ -178,8 +212,42 @@ impl ProtoDeckApp {
             .collect();
         if !auto_profiles.is_empty() {
             let _ = cmd_tx.send(BackendCommand::StartAll {
-                profiles: auto_profiles,
+                profiles: auto_profiles.clone(),
                 users: config.users.clone(),
+            });
+        }
+
+        // Spawn a background boot-readiness watcher (4s & 12s after launch):
+        // At Windows logon second 0, Wi-Fi/LAN DHCP may not have acquired an IP yet, causing
+        // display IP to show 127.0.0.1 or specific-IP profile binds to fail initially.
+        {
+            let delayed_cmd_tx = cmd_tx.clone();
+            let delayed_status_rx = status_rx.clone();
+            let delayed_ui_tx = ui_event_tx.clone();
+            let delayed_ctx = cc.egui_ctx.clone();
+            let delayed_profiles = auto_profiles;
+            let delayed_users = config.users.clone();
+            std::thread::spawn(move || {
+                for wait_secs in [4u64, 8u64] {
+                    std::thread::sleep(Duration::from_secs(wait_secs));
+                    let _ = delayed_ui_tx.send(UiEvent::RefreshInterfaces);
+                    if !delayed_profiles.is_empty() {
+                        let current = delayed_status_rx.borrow().clone();
+                        for p in &delayed_profiles {
+                            let running = current
+                                .get(&p.id)
+                                .map(|s| s.is_running())
+                                .unwrap_or(false);
+                            if !running {
+                                let _ = delayed_cmd_tx.send(BackendCommand::StartProfile {
+                                    profile: p.clone(),
+                                    users: delayed_users.clone(),
+                                });
+                            }
+                        }
+                    }
+                    delayed_ctx.request_repaint();
+                }
             });
         }
 
@@ -193,13 +261,41 @@ impl ProtoDeckApp {
             && config.general.master_password_hash.is_some();
 
         let allow_close = Arc::new(AtomicBool::new(false));
-        let tray = SystemTrayManager::try_new(
+        let launch_hidden = start_minimized || config.general.start_minimized;
+
+        // At Windows logon, explorer.exe's notification area may not be ready at second 0.
+        // Retry briefly when launching hidden so the tray icon is never silently dropped.
+        #[allow(unused_mut)]
+        let mut tray = SystemTrayManager::try_new(
             cc.egui_ctx.clone(),
             allow_close.clone(),
             cmd_tx.clone(),
         );
-        let start_hidden_pending =
-            (start_minimized || config.general.start_minimized) && tray.is_some();
+        #[cfg(windows)]
+        if tray.is_none() && launch_hidden {
+            for _ in 0..12 {
+                std::thread::sleep(Duration::from_millis(400));
+                tray = SystemTrayManager::try_new(
+                    cc.egui_ctx.clone(),
+                    allow_close.clone(),
+                    cmd_tx.clone(),
+                );
+                if tray.is_some() {
+                    break;
+                }
+            }
+        }
+        if tray.is_none() && launch_hidden {
+            telemetry.log(
+                LogLevel::Warn,
+                None,
+                None,
+                "System Tray belum siap saat Startup — menampilkan jendela utama agar aplikasi tetap mudah diakses.",
+            );
+        }
+
+        let start_hidden_pending = launch_hidden && tray.is_some();
+        let reveal_window_pending = cfg!(windows) && launch_hidden && tray.is_none();
 
         Self {
             store,
@@ -232,10 +328,12 @@ impl ProtoDeckApp {
             security_state: SecurityViewState::default(),
             logs_state: LogsViewState::default(),
             settings_state: SettingsViewState::default(),
+            startup_status,
             startup_status_msg: None,
             tray,
             allow_close,
             start_hidden_pending,
+            reveal_window_pending,
             last_repaint: Instant::now(),
         }
     }
@@ -705,6 +803,9 @@ impl ProtoDeckApp {
                         format!("GitHub auto-update failed: {}", err),
                     );
                 }
+                UiEvent::RefreshInterfaces => {
+                    self.refresh_network_and_firewall();
+                }
             }
         }
     }
@@ -759,6 +860,9 @@ impl eframe::App for ProtoDeckApp {
         if self.start_hidden_pending {
             self.start_hidden_pending = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else if self.reveal_window_pending {
+            self.reveal_window_pending = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         }
 
         // Intercept window close (X) for Minimize-to-Tray on Windows
@@ -1307,6 +1411,7 @@ impl eframe::App for ProtoDeckApp {
                     &mut self.settings_state,
                     &mut self.config.general,
                     &self.updater_state,
+                    &self.startup_status,
                     &self.store.data_dir,
                     &self.store.config_path,
                     self.startup_status_msg.as_deref(),
@@ -1314,12 +1419,28 @@ impl eframe::App for ProtoDeckApp {
                     match act {
                         SettingsAction::SaveGeneral(_) => {
                             self.save_config();
+                            if self.config.general.auto_start_windows {
+                                if let Ok(cmd) = set_windows_auto_start(
+                                    true,
+                                    self.config.general.start_minimized,
+                                ) {
+                                    self.startup_status = inspect_windows_auto_start();
+                                    self.startup_status_msg = Some(format!(
+                                        "Startup Registry disinkronkan: {}",
+                                        cmd
+                                    ));
+                                }
+                            }
                         }
                         SettingsAction::ToggleWindowsStartup(enable) => {
-                            match set_windows_auto_start(enable) {
-                                Ok(()) => {
+                            match set_windows_auto_start(
+                                enable,
+                                self.config.general.start_minimized,
+                            ) {
+                                Ok(cmd) => {
+                                    self.startup_status = inspect_windows_auto_start();
                                     self.startup_status_msg = Some(if enable {
-                                        "Berhasil didaftarkan di Windows Startup (--minimized).".into()
+                                        format!("Berhasil didaftarkan di Windows Startup: {}", cmd)
                                     } else {
                                         "Berhasil dihapus dari Windows Startup.".into()
                                     });
@@ -1327,8 +1448,33 @@ impl eframe::App for ProtoDeckApp {
                                 }
                                 Err(e) => {
                                     self.config.general.auto_start_windows = !enable;
+                                    self.startup_status = inspect_windows_auto_start();
                                     self.startup_status_msg =
                                         Some(format!("Gagal mengatur Startup Registry: {}", e));
+                                }
+                            }
+                        }
+                        SettingsAction::SyncWindowsStartup => {
+                            match set_windows_auto_start(
+                                self.config.general.auto_start_windows,
+                                self.config.general.start_minimized,
+                            ) {
+                                Ok(cmd) => {
+                                    self.startup_status = inspect_windows_auto_start();
+                                    self.startup_status_msg = Some(if self.config.general.auto_start_windows {
+                                        format!(
+                                            "Windows Startup & StartupApproved berhasil disinkronkan: {}",
+                                            cmd
+                                        )
+                                    } else {
+                                        "Entri Windows Startup dibersihkan sesuai pengaturan (Nonaktif).".into()
+                                    });
+                                    self.save_config();
+                                }
+                                Err(e) => {
+                                    self.startup_status = inspect_windows_auto_start();
+                                    self.startup_status_msg =
+                                        Some(format!("Gagal menyinkronkan Startup Registry: {}", e));
                                 }
                             }
                         }
